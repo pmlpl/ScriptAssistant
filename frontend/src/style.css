@@ -1,0 +1,178 @@
+/* 剧本助手 · iOS/macOS 简约浅色风：白卡、0.5px 边框、克制用色 */
+:root {
+  --bg: #f5f5f7;
+  --card: #ffffff;
+  --border: rgba(0, 0, 0, 0.12);
+  --border-strong: rgba(0, 0, 0, 0.24);
+  --text: #1d1d1f;
+  --text-2: #6e6e73;
+  --text-3: #aeaeb2;
+  --blue: #0a60ff;
+  --blue-bg: #eaf1ff;
+  --green: #1d9e75;
+  --green-bg: #e4f4ee;
+  --amber: #ba7517;
+  --amber-bg: #faf0dc;
+  --red: #d84343;
+  --red-bg: #fbebeb;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
+    'Segoe UI', 'Microsoft YaHei', sans-serif;
+  --mono: 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3 { font-weight: 500; margin: 0; }
+p { margin: 0; }
+
+button {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--card);
+  border: 0.5px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 5px 12px;
+  cursor: pointer;
+  transition: background 0.15s, opacity 0.15s;
+}
+button:hover { background: #f0f0f2; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+button.primary:hover { background: #0a52dd; }
+button.danger { color: var(--red); }
+
+input, textarea {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--card);
+  border: 0.5px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  outline: none;
+}
+input:focus, textarea:focus { border-color: var(--blue); }
+
+.card {
+  background: var(--card);
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  border-radius: 10px;
+  padding: 2px 9px;
+  white-space: nowrap;
+}
+.badge.gray { background: #eeeef0; color: var(--text-2); }
+.badge.blue { background: var(--blue-bg); color: var(--blue); }
+.badge.green { background: var(--green-bg); color: var(--green); }
+.badge.amber { background: var(--amber-bg); color: var(--amber); }
+.badge.red { background: var(--red-bg); color: var(--red); }
+
+.dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.dot.on { background: var(--green); }
+.dot.off { background: var(--text-3); }
+
+.progress-track {
+  height: 5px;
+  background: #e8e8ec;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  background: var(--blue);
+  border-radius: 3px;
+  transition: width 0.3s;
+}
+
+.muted { color: var(--text-2); }
+.hint { color: var(--text-3); font-size: 11px; }
+
+/* iOS 分段控件（胶囊切换） */
+.seg {
+  display: inline-flex;
+  background: #e6e6ea;
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+  flex: none;
+}
+.seg button {
+  border: none;
+  background: transparent;
+  border-radius: 7px;
+  padding: 4px 16px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.seg button.on {
+  background: var(--card);
+  color: var(--text);
+  border: 0.5px solid var(--border);
+}
+
+/* 查看模式下拉（资源管理器式） */
+.vwrap { position: relative; }
+.vbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 4px 12px;
+}
+.vmenu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  background: var(--card);
+  border: 0.5px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 4px;
+  min-width: 132px;
+  z-index: 40;
+}
+.vmenu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  border: none;
+  background: transparent;
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.vmenu button:hover { background: var(--bg); }
+.vmenu button.on { color: var(--blue); background: var(--blue-bg); }
+.vmenu svg { color: var(--text-2); flex: none; }
+.vmenu button.on svg { color: var(--blue); }
+
+.spin {
+  display: inline-block;
+  width: 12px; height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: var(--blue);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  vertical-align: -2px;
+}
+@keyframes spin { to { transform: rotate(360deg); } }

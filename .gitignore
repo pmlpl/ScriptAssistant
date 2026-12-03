@@ -1,0 +1,33 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 前端依赖与构建产物
+node_modules/
+dist/
+.vite/
+*.local
+
+# 环境与密钥（.env.example 是模板，可入库）
+.env
+.env.*
+!.env.example
+
+# AI 助手本地记忆与截图缓存（个人笔记，不入库）
+.workbuddy/
+.screenshots/
+
+# 运行产物
+backend/data/assets/*
+!backend/data/assets/.gitkeep
+# P3 工坊样图（验收后即清理，不入库）
+backend/data/forge_samples/*
+!backend/data/forge_samples/.gitkeep
+
+# 排查/调试临时产物（用完即删，不该出现在仓库里）
+*.log
+*.tmp
+*.tmp.*
+scripts/*.tmp.*

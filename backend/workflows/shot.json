@@ -1,0 +1,109 @@
+{
+  "name": "shot",
+  "kind": "shot",
+  "hardware_tier": "lite",
+  "created_at": "2026-12-01T22:26:05",
+  "decision": {
+    "model": {
+      "loader": "DiffusersLoader",
+      "model_path": "anything-v5"
+    },
+    "width": 512,
+    "height": 768,
+    "steps": 26,
+    "cfg": 7.0,
+    "sampler": "dpmpp_2m",
+    "scheduler": "karras",
+    "denoise": 1.0,
+    "positive_prefix": "masterpiece, best quality",
+    "negative": "lowres, bad anatomy, bad hands, extra fingers, missing fingers, extra limbs, malformed limbs, mutated hands, fused fingers, text, watermark, signature, username, blurry, worst quality, low quality",
+    "rationale": "lite 档、显存 6.0G：anything-v5，512x768 / 26 步 / cfg 7.0",
+    "source": "rule"
+  },
+  "default_negative": "lowres, bad anatomy, bad hands, extra fingers, missing fingers, extra limbs, malformed limbs, mutated hands, fused fingers, text, watermark, signature, username, blurry, worst quality, low quality",
+  "workflow": {
+    "3": {
+      "class_type": "DiffusersLoader",
+      "inputs": {
+        "model_path": "anything-v5"
+      }
+    },
+    "4": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "{{prompt}}",
+        "clip": [
+          "3",
+          1
+        ]
+      }
+    },
+    "5": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "{{negative}}",
+        "clip": [
+          "3",
+          1
+        ]
+      }
+    },
+    "6": {
+      "class_type": "EmptyLatentImage",
+      "inputs": {
+        "width": "{{width}}",
+        "height": "{{height}}",
+        "batch_size": 1
+      }
+    },
+    "7": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "3",
+          0
+        ],
+        "seed": "{{seed}}",
+        "steps": 26,
+        "cfg": 7.0,
+        "sampler_name": "dpmpp_2m",
+        "scheduler": "karras",
+        "positive": [
+          "4",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "6",
+          0
+        ],
+        "denoise": 1.0
+      }
+    },
+    "8": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "7",
+          0
+        ],
+        "vae": [
+          "3",
+          2
+        ]
+      }
+    },
+    "9": {
+      "class_type": "PreviewImage",
+      "inputs": {
+        "images": [
+          "8",
+          0
+        ]
+      }
+    }
+  }
+}
