@@ -22,6 +22,8 @@ dist/
 # 运行产物
 backend/data/assets/*
 !backend/data/assets/.gitkeep
+# 样例项目的图（随仓库分发，clone 后能直接看到出图效果）
+!backend/data/assets/demo/
 # P3 工坊样图（验收后即清理，不入库）
 backend/data/forge_samples/*
 !backend/data/forge_samples/.gitkeep

@@ -1,3 +1,5 @@
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 # ScriptAssistant（剧本助手）
 
 一句话：**把一段灵感变成一份可以开工的漫剧包**。灵感 → 剧本（多版本留痕）→ 分镜 → 角色卡澄清 → ComfyUI 出图 → 一键导出 zip。
@@ -34,6 +36,26 @@ cd backend && LLM_BASE_URL=http://127.0.0.1:9999/v1 LLM_API_KEY=mock uv run uvic
 cd backend && uv run pytest -q        # 当前 250 passed / 250
 ```
 
+## 一键导入样例数据
+
+不用自己跑 LLM、不用装 ComfyUI，clone 下来就能看到完整链路长什么样。仓库自带一份
+可直接入库的样例数据：**项目 + 5 版剧本 + 12 场景 + 48 分镜 + 7 角色卡 + 46 资产
++ 13 次澄清会话 + 193 条 agent 对话日志 + 4 份项目工作流**。
+
+```bash
+cd backend
+uv run python scripts/seed_demo.py     # 导到独立库 script_assistant_demo，不碰你 .env 里的库
+```
+
+然后用这个 `DATABASE_URL` 启动后端就能浏览：
+
+```
+DATABASE_URL=mysql+asyncmy://root:123456@127.0.0.1:3306/script_assistant_demo?charset=utf8mb4
+```
+
+样例图（缩略版，46 张）在 `backend/data/assets/demo/`，详情见
+[backend/seed/README.md](backend/seed/README.md)。
+
 ## 配置（backend/.env）
 
 | 键 | 说明 |
@@ -66,7 +88,7 @@ cd backend && uv run pytest -q        # 当前 250 passed / 250
 ## 目录
 
 ```
-backend/     FastAPI 应用（app/routers 服务层、tests/ 250 条、workflows/ 出图模板、scripts/ 工具脚本）
+backend/     FastAPI 应用（app/routers 服务层、tests/ 250 条、workflows/ 出图模板、scripts/ 工具脚本、seed/ 样例数据）
 frontend/    Vue3 工作台（src/views 两页面、src/components 三栏、src/stores 状态、src/api SSE 解析）
 docs/        全部设计与实施文档（事实源在代码，文档是同步快照）
 output/      验收归档（缓存命中日志等）
