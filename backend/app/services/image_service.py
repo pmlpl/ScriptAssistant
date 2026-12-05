@@ -7,6 +7,7 @@ harness 在这里把 ComfyUI 当工具用：模板来自工坊验收后的 workf
 from __future__ import annotations
 
 import random
+import re
 from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,8 +56,10 @@ def inject_character_ref(
     if not consumers:
         return graph  # 图里没有采样节点（异常模板），原样返回，不影响出图
 
-    # 单人 0.5 已验证；多人串联时单个权重压低，否则两张脸会互相盖过去
-    each = float(weight) if weight is not None else (0.5 if len(names) == 1 else 0.55)
+    # 单人 0.5 已验证；多人串联时单个权重压低，否则两张脸会互相盖过去。
+    # P13.6：全身 wide shot 里 portrait 参考图权重过高会把脸硬塞进全身，导致头大身小、
+    # 姿态僵硬，双人在 0.55 下互相污染成同一张脸；降到 0.4 让文本和参考图平衡。
+    each = float(weight) if weight is not None else (0.5 if len(names) == 1 else 0.4)
     model_ref = graph[consumers[0]]["inputs"]["model"]
 
     def take_id(start: int) -> str:
@@ -137,6 +140,41 @@ def _latent_size(graph: dict) -> tuple[int, int]:
     return (0, 0)
 
 
+# P10 dynamic_mask：图里 LoadImage 引用的角色参考图（char_{角色id}_{资产id}.png）
+_CHAR_REF_RE = re.compile(r"^char_(\d+)_(\d+)\.png$")
+
+
+async def upload_graph_ref_images(
+    db: AsyncSession, project: Project, graph: dict, comfy: ComfyClient
+) -> None:
+    """把图里 LoadImage 引用的角色参考图补传到 ComfyUI input 目录。
+
+    dynamic_mask 工作流的参考图是**烘进图里**的（每人一张），不像 P8 那样渲染后再插链，
+    所以提交前必须先把文件传上去，否则 ComfyUI 报「Invalid image file」。
+    """
+    for node in graph.values():
+        if not isinstance(node, dict) or node.get("class_type") != "LoadImage":
+            continue
+        inputs = node.get("inputs") or {}
+        name = inputs.get("image")
+        if not isinstance(name, str):
+            continue
+        match = _CHAR_REF_RE.match(name)
+        if not match:
+            continue
+        asset_id = int(match.group(2))
+        asset = await db.get(Asset, asset_id)
+        if asset is None or asset.project_id != project.id:
+            raise LookupError(
+                f"参考图 {name!r} 对应的资产 {asset_id} 不存在：先用 generate_character_image "
+                "出 portrait 参考图"
+            )
+        path = assets_root() / asset.file_path
+        if not path.is_file():
+            raise FileNotFoundError(f"参考图文件不存在：{path}")
+        inputs["image"] = await comfy.upload_image(name, path.read_bytes())
+
+
 def render_workflow(tpl, prompts: dict, seed: int) -> dict:
     """填模板。区域条件模板（含 {{prompt2}}）走分角色填法，普通模板用整段 prompt。"""
     d = tpl.decision
@@ -154,7 +192,9 @@ def render_workflow(tpl, prompts: dict, seed: int) -> dict:
     }
     if "prompt2" in used_placeholders(tpl.workflow):
         chars = prompts.get("characters") or []
-        params["prompt"] = ", ".join(x for x in (prefix, prompts.get("head") or "") if x)
+        # P13.5：区域模板的全局 prompt 不带人数（否则全局画一对 + 左右各一个 = 三个人）
+        head = prompts.get("head_regions") or prompts.get("head") or ""
+        params["prompt"] = ", ".join(x for x in (prefix, head) if x)
         params["prompt2"] = chars[0] if len(chars) > 0 else ""
         params["prompt3"] = chars[1] if len(chars) > 1 else ""
     workflow = render(tpl.workflow, **params)
@@ -165,12 +205,76 @@ def new_seed() -> int:
     return random.randint(1, 2**31 - 1)
 
 
-def resolve_template_name(kind: str, template_name: str | None = None, people: int = 0) -> str:
-    """模板优选：显式指定 > 双人区域模板 `{kind}_hires2`（people≥2）> `{kind}_hires` > `{kind}`。"""
+# P13.3：画幅跟着景别走。此前所有镜头工作流都是 896×1344（竖构图），
+# 「全景」也按竖构图出，结果走廊双人戏被裁成「左边一个人 + 右下角一只脚」。
+# SDXL 的甜点像素约 100 万，下面的尺寸都贴着这个量级。
+_SHOT_SIZE_CANVAS = {
+    "远景": (1344, 896),
+    "全景": (1344, 896),
+    "中景": (1152, 896),
+    "近景": (896, 1152),
+    "特写": (896, 1152),
+}
+
+
+def canvas_for_shot(shot_size: str | None) -> tuple[int, int] | None:
+    """按景别给画幅；认不出就返回 None（沿用工作流自带尺寸）。"""
+    key = (shot_size or "").strip()
+    return _SHOT_SIZE_CANVAS.get(key)
+
+
+def apply_canvas(tpl, shot_size: str | None) -> tuple[int, int, int, int] | None:
+    """把景别对应的画幅写进模板 decision，返回 (旧宽, 旧高, 新宽, 新高)。
+
+    返回旧尺寸是必须的：区域采样模板里 `ConditioningSetArea` 的坐标是**按画布硬算好的**
+    （896 宽就是左 0-448、右 448-896），换画幅不跟着缩放，人物会被裁到画布外。
+    """
+    size = canvas_for_shot(shot_size)
+    decision = getattr(tpl, "decision", None)
+    if size is None or not isinstance(decision, dict):
+        return None
+    old = (int(decision.get("width") or 0), int(decision.get("height") or 0))
+    decision["width"], decision["height"] = size
+    if not old[0] or not old[1] or old == size:
+        return None
+    return (old[0], old[1], size[0], size[1])
+
+
+def scale_regions(graph: dict, canvas: tuple[int, int, int, int]) -> None:
+    """按画幅变化等比缩放区域采样节点（ConditioningSetArea）的坐标与尺寸。"""
+    w0, h0, w1, h1 = canvas
+    if not (w0 and h0):
+        return
+    for node in graph.values():
+        if not isinstance(node, dict) or node.get("class_type") != "ConditioningSetArea":
+            continue
+        inputs = node.get("inputs") or {}
+        for key, base in (("x", w0), ("width", w0), ("height", h0)):
+            value = inputs.get(key)
+            if isinstance(value, (int, float)):
+                inputs[key] = int(round(value * (w1 if base == w0 else h1) / base))
+
+
+def resolve_template_name(
+    kind: str,
+    template_name: str | None = None,
+    people: int = 0,
+    shot_size: str | None = None,
+) -> str:
+    """模板优选：显式指定 > 双人区域模板 `{kind}_hires2`（people≥2）> `{kind}_hires` > `{kind}`。
+
+    P13.6：双人远景/全景用单段 hires 模板更稳（左右对半切的区域模板会把纵深场景裁到边框）。
+    这里只在数据库没有可用工作流、也没有显式指定模板时兜底，不会覆盖用户创建的工作流。
+    """
     if template_name:
         return template_name
-    candidates = [f"{kind}_hires2"] if people >= 2 else []
-    candidates.append(f"{kind}_hires")
+    wide_shot = (shot_size or "").strip() in ("远景", "全景")
+    if people >= 2 and wide_shot:
+        candidates = [f"{kind}_hires", kind]
+    else:
+        candidates = [f"{kind}_hires2"] if people >= 2 else []
+        candidates.append(f"{kind}_hires")
+        candidates.append(kind)
     for name in candidates:
         try:
             load_template(name)
@@ -183,6 +287,7 @@ def resolve_template_name(kind: str, template_name: str | None = None, people: i
 async def resolve_template(
     db: AsyncSession, project: Project, kind: str, people: int = 0,
     template_name: str | None = None, workflow_id: int | None = None,
+    shot_size: str | None = None,
 ):
     """选工作流：显式资产 id → 显式文件名 → 资产库（项目 active > 全局 active，按人数选模式）→ 文件模板兜底。"""
     from app.services import workflow_assets as assets
@@ -193,10 +298,11 @@ async def resolve_template(
             return assets.to_template(wf), wf.name
     if template_name:
         return load_template(template_name), template_name
-    wf = await assets.resolve_for_generation(db, project.id, kind, people)
+    wide_shot = (shot_size or "").strip() in ("远景", "全景")
+    wf = await assets.resolve_for_generation(db, project.id, kind, people, wide_shot=wide_shot)
     if wf is not None:
         return assets.to_template(wf), wf.name
-    name = resolve_template_name(kind, None, people)
+    name = resolve_template_name(kind, None, people, shot_size=shot_size)
     return load_template(name), name
 
 
@@ -213,10 +319,19 @@ async def _save(
     seed: int | None,
     dry_run: bool,
     character_refs: list[Asset] | None = None,
+    canvas: tuple[int, int, int, int] | None = None,
 ) -> dict:
     seed = seed if seed is not None else new_seed()
     rendered = render_workflow(tpl, prompts, seed)
-    if character_refs and not dry_run:
+    if canvas:  # P13.3：画幅变了，区域采样坐标要跟着缩放，否则人被裁到画布外
+        scale_regions(rendered["workflow"], canvas)
+    # P10 dynamic_mask：图里已经有 IP-Adapter 区域条件（每人一张参考图），
+    # 不能再叠加 P8 的 inject_character_ref（会变成两条参考链互相稀释）。
+    has_ipadapter = any(
+        isinstance(n, dict) and str(n.get("class_type", "")).startswith("IPAdapter")
+        for n in rendered["workflow"].values()
+    )
+    if character_refs and not dry_run and not has_ipadapter:
         # 参考图上传失败只降级成普通出图，不能让整张图失败
         try:
             names = []
@@ -228,6 +343,9 @@ async def _save(
             rendered["workflow"] = inject_character_ref(rendered["workflow"], names)
         except (OSError, ComfyError):
             pass
+    if has_ipadapter and not dry_run:
+        # dynamic_mask：参考图烘在图里，提交前补传（失败要让这次出图失败，不静默降级）
+        await upload_graph_ref_images(db, project, rendered["workflow"], comfy)
     if dry_run:
         # 离线兜底：把填好提示词的 API 格式工作流交给用户手动拖进 ComfyUI
         return {"dry_run": True, "template": template_name, "seed": seed, **rendered}
@@ -272,7 +390,7 @@ async def _save(
 async def generate_character(
     db: AsyncSession, comfy: ComfyClient, character: Character, project: Project,
     *, seed: int | None = None, dry_run: bool = False, template_name: str | None = None,
-    workflow_id: int | None = None, portrait: bool = False,
+    workflow_id: int | None = None, portrait: bool = False, adopt: bool | None = None,
 ) -> dict:
     from app.services.prompt_factory import build_character_image_prompt
 
@@ -287,7 +405,17 @@ async def generate_character(
     if not dry_run:
         # 第一张图默认成为角色卡基准图；用户可用 /characters/{id}/ref 换
         if portrait:
-            character.portrait_asset_id = result["asset"].id
+            # P13.1：portrait 只在**第一次**自动采用。已有参考图时新图只是候选，
+            # 不覆盖——否则助手重出一张更差的，会把用户认可过的那张顶掉（实测 184 顶掉 175）。
+            # adopt=True 表示用户明确说「就用这张」，才允许替换。
+            first_time = character.portrait_asset_id is None
+            if first_time or adopt:
+                character.portrait_asset_id = result["asset"].id
+                result["portrait_adopted"] = True
+            else:
+                result["portrait_adopted"] = False
+                result["candidate_portrait_asset_id"] = result["asset"].id
+            result["portrait_asset_id"] = character.portrait_asset_id
         elif character.ref_asset_id is None:
             character.ref_asset_id = result["asset"].id
         await db.commit()
@@ -303,22 +431,34 @@ async def generate_shot(
 
     if not shot.image_prompt_en:
         raise LookupError("该镜头还没有英文出图 tag（image_prompt_en 为空）：请重跑一次 split")
-    prompts = build_shot_image_prompt(shot, project, characters)
+    # P13：有 portrait 的角色，文本里剥掉发色/发型，交给参考图说话（否则文本压过参考图）
+    portrait_ids = {c.id for c in characters if c.portrait_asset_id}
+    prompts = build_shot_image_prompt(shot, project, characters, ref_ids=portrait_ids)
     people = len(prompts["characters"])
-    tpl, name = await resolve_template(db, project, "shot", people, template_name, workflow_id)
-    # P8：双人同图锁两张脸在当前区域采样模板上会互相干扰（实测见 P8 交付说明）：
-    # 区域模板本身已按左右分区重绘，再叠 attn_mask/双 IPAdapter 会切碎人物。
-    # 所以默认只锁第一个有参考图的角色（稳定优先）；要试双参考把 [:1] 改成 [:2]。
-    ref_ids = [
+    tpl, name = await resolve_template(db, project, "shot", people, template_name, workflow_id, shot_size=shot.shot_size)
+    # P13.3：全景/远景走横构图，中景近方，近景特写走竖构图（此前一律竖构图，全景必裁人）
+    canvas = apply_canvas(tpl, shot.shot_size)
+    # P8：双人同图锁两张脸在**区域模板**上会互相干扰（左右分区 + attn_mask/双 IPAdapter 会切碎人物），
+    # 所以区域模板只锁第一个有参考图的角色。
+    # P13.6：wide shot 走单段模板时，单段没有左右分区，反而应该锁所有有参考图的角色，
+    # 否则另一个人会自由发挥成路人。
+    is_region_tpl = any(
+        isinstance(n, dict) and str(n.get("class_type", "")).startswith(
+            ("ConditioningSetArea", "IPAdapter")
+        )
+        for n in (tpl.workflow or {}).values()
+    )
+    all_ref_ids = [
         c.portrait_asset_id or c.ref_asset_id
         for c in characters
         if c.portrait_asset_id or c.ref_asset_id
-    ][:1]
+    ]
+    ref_ids = all_ref_ids[:1] if is_region_tpl else all_ref_ids
     ref_assets = [a for a in [await db.get(Asset, i) for i in ref_ids] if a is not None]
     result = await _save(
         db, comfy, project, kind="shot", ref_id=shot.id,
         tpl=tpl, template_name=name, prompts=prompts, seed=seed, dry_run=dry_run,
-        character_refs=ref_assets,
+        character_refs=ref_assets, canvas=canvas,
     )
     shot.prompt = result["prompt"]  # 最终英文提示词落库，便于复现/对照
     if not dry_run:

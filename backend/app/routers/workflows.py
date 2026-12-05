@@ -22,7 +22,7 @@ class WorkflowCreate(BaseModel):
     project_id: int | None = None
     name: str = Field(min_length=1, max_length=64)
     kind: str = Field(pattern="^(character|shot)$")
-    mode: str | None = Field(default=None, pattern="^(txt2img|hires|hires_regions)$")
+    mode: str | None = Field(default=None, pattern="^(txt2img|hires|hires_regions|dynamic_mask)$")
     spec: dict[str, Any]
     default_negative: str = ""
     source: str = Field(default="manual", pattern="^(rule|llm|manual)$")
@@ -32,7 +32,7 @@ class WorkflowCreate(BaseModel):
 class WorkflowPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
     spec: dict[str, Any] | None = None
-    mode: str | None = Field(default=None, pattern="^(txt2img|hires|hires_regions)$")
+    mode: str | None = Field(default=None, pattern="^(txt2img|hires|hires_regions|dynamic_mask)$")
 
 
 class ActivateBody(BaseModel):

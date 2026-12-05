@@ -39,10 +39,14 @@ async def character_generate(
     character_id: int,
     body: GenerateRequest,
     portrait: bool = False,
+    adopt: bool = False,
     db: AsyncSession = Depends(get_db),
     comfy: ComfyClient = Depends(get_comfy),
 ):
-    """出角色图（默认三视图立绘）。portrait=true 出单人参考图，专供 IP-Adapter 锁人脸。"""
+    """出角色图（默认三视图立绘）。portrait=true 出单人参考图，专供 IP-Adapter 锁人脸。
+
+    P13.1：已有参考图时，新图只是**候选**，不自动替换（adopt=true 才替换）。
+    """
     char = await db.get(Character, character_id)
     if char is None:
         raise HTTPException(status_code=404, detail="character not found")
@@ -50,13 +54,26 @@ async def character_generate(
     try:
         result = await generate_character(
             db, comfy, char, project, seed=body.seed, dry_run=body.dry_run,
-            template_name=body.template, portrait=portrait,
+            template_name=body.template, portrait=portrait, adopt=adopt or None,
         )
     except Exception as exc:
         raise comfy_http_error(exc)
     if result["dry_run"]:
         return result
-    return asset_out(result["asset"])
+    out = asset_out(result["asset"])
+    if portrait:
+        # 额外带上「这张是候选还是已采用」——AssetOut 是共用 schema，不为它加字段，
+        # 这里返回 dict（端点没声明 response_model，前端按字段读，多几个键不影响）
+        payload = out.model_dump()
+        payload.update(
+            {
+                "portrait_adopted": result.get("portrait_adopted"),
+                "candidate_portrait_asset_id": result.get("candidate_portrait_asset_id"),
+                "portrait_asset_id": result.get("portrait_asset_id"),
+            }
+        )
+        return payload
+    return out
 
 
 @router.post("/shots/{shot_id}/generate")
@@ -133,6 +150,27 @@ async def character_ref(
     char.ref_asset_id = asset.id
     await db.commit()
     return {"character_id": char.id, "ref_asset_id": asset.id}
+
+
+@router.post("/characters/{character_id}/portrait")
+async def character_portrait(
+    character_id: int, body: CharacterRefRequest, db: AsyncSession = Depends(get_db)
+):
+    """把某张角色图选为 IP-Adapter 锁脸用的参考像（portrait_asset_id）。
+
+    P11：重出 portrait 后要能「挑一张」——出了几张候选，得能指定哪张当参考像。
+    """
+    char = await db.get(Character, character_id)
+    if char is None:
+        raise HTTPException(status_code=404, detail="character not found")
+    asset = await db.get(Asset, body.asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="asset not found")
+    if asset.project_id != char.project_id or asset.kind != "character" or asset.ref_id != char.id:
+        raise HTTPException(status_code=409, detail="asset 不是该角色出过的角色图")
+    char.portrait_asset_id = asset.id
+    await db.commit()
+    return {"character_id": char.id, "portrait_asset_id": asset.id}
 
 
 @router.post("/assets/import", status_code=201)

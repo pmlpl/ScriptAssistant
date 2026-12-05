@@ -68,7 +68,8 @@ def test_style_tags_skip_placeholder_and_chinese_only_style():
     class P:
         style_config = {"style_anchor": "日系赛璐璐"}
 
-    assert style_tags(P) == ""  # P4.9：纯中文画风不进 CLIP（不再兜底原样）
+    # P13.4：纯中文画风不再被整段丢弃（丢弃 = 没有画风控制，模型自由发挥成重墨线漫画）
+    assert style_tags(P) == "cel shading, japanese anime style, anime screencap, soft shading, pastel colors"
     P.style_config = {"style_anchor": "日系赛璐璐\nanime style, cel shading"}
     assert style_tags(P) == "anime style, cel shading"
     P.style_config = {"style_suffix": "anime style"}  # 老键名也认
@@ -121,13 +122,14 @@ def test_build_shot_prompt_breaks_between_characters():
     # 画风/画面在前，角色外貌各自 BREAK 分段（防身份串味）
     out = build_shot_image_prompt(S, P, [C("中文\n1boy, short black hair")])
     assert out["prompt"] == "anime style, train station exit, luggage, wide shot, BREAK, 1boy, short black hair"
-    assert out["negative"] == ""
+    # P13.4：镜头图统一挡掉「重墨线漫画分镜」观感，负向词里必然带风格负向
+    assert "thick outlines" in out["negative"]
 
     two = build_shot_image_prompt(
         S, P, [C("1boy, black hair", "lowres, 畸形"), C("1girl, long hair")]
     )
     assert two["prompt"].count(BREAK) == 2
-    assert two["negative"] == "lowres"  # 中文负向词条被丢弃
+    assert two["negative"].startswith("lowres")  # 中文负向词条被丢弃，风格负向追加在后
 
 
 def test_people_tags_count_and_gender_inference():
@@ -358,3 +360,51 @@ async def test_character_ref_and_asset_import(client, seeded_templates):
                           files={"file": ("x.exe", b"MZ", "application/octet-stream")})
     assert r.status_code == 422
     assert (await client.get("/api/assets/999/file")).status_code == 404
+
+
+# ---- P13.1：portrait 只在首次自动采用，覆盖要显式 adopt ----
+async def test_first_portrait_adopted_second_is_only_candidate(client, seeded_templates):
+    """重出一张更差的 portrait 不能把用户认可过的那张顶掉（实测 184 顶掉 175）。"""
+    seeded_templates()
+    _, _, chars = await _project_with_split(client, {"style_suffix": "anime style"})
+    cid = chars[0]["id"]
+    await _prompt_char(client, cid)
+
+    r1 = await client.post(f"/api/characters/{cid}/generate?portrait=true", json={"seed": 1})
+    assert r1.status_code == 200, r1.text
+    first = r1.json()
+    assert first["portrait_adopted"] is True
+    assert first["portrait_asset_id"] == first["id"]
+
+    r2 = await client.post(f"/api/characters/{cid}/generate?portrait=true", json={"seed": 2})
+    second = r2.json()
+    assert second["portrait_adopted"] is False
+    assert second["candidate_portrait_asset_id"] == second["id"]
+    assert second["portrait_asset_id"] == first["id"]  # 旧参考图仍是旧的
+
+    r3 = await client.post(
+        f"/api/characters/{cid}/generate?portrait=true&adopt=true", json={"seed": 3}
+    )
+    third = r3.json()
+    assert third["portrait_adopted"] is True
+    assert third["portrait_asset_id"] == third["id"]
+
+
+async def test_non_portrait_character_image_never_touches_portrait(
+    client, seeded_templates, db_session_factory
+):
+    """三视图定稿稿只写 ref_asset_id，不能动 portrait（两者用途不同）。"""
+    from app.models.tables import Character
+
+    seeded_templates()
+    _, _, chars = await _project_with_split(client, {"style_suffix": "anime style"})
+    cid = chars[0]["id"]
+    await _prompt_char(client, cid)
+
+    p = (await client.post(f"/api/characters/{cid}/generate?portrait=true", json={"seed": 5})).json()
+    await client.post(f"/api/characters/{cid}/generate", json={"seed": 6})
+
+    async with db_session_factory() as db:
+        row = await db.get(Character, cid)
+        assert row.portrait_asset_id == p["id"]
+        assert row.ref_asset_id is not None and row.ref_asset_id != p["id"]

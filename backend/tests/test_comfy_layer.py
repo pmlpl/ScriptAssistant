@@ -182,6 +182,26 @@ async def test_client_wait_polls_until_done_and_returns_images():
     await c.aclose()
 
 
+async def test_client_wait_returns_final_output_node_first():
+    """多段工作流（dynamic_mask 阶段1预览 12 / 阶段2成图 59）必须先返回最终那张。
+
+    否则出图链路会存下阶段 1 的图——阶段 2 的锁脸结果根本没进资产（实测踩过）。
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/history/"):
+            return httpx.Response(200, json={"pid": {"outputs": {
+                "12": {"images": [{"filename": "stage1.png", "subfolder": "", "type": "temp"}]},
+                "59": {"images": [{"filename": "stage2.png", "subfolder": "", "type": "temp"}]},
+            }, "status": {"status_str": "success", "completed": True}}})
+        return httpx.Response(404)
+
+    c = _client(handler, poll_interval=0.01)
+    images = await c.wait("pid")
+    assert [i["filename"] for i in images] == ["stage2.png", "stage1.png"]
+    await c.aclose()
+
+
 async def test_client_wait_raises_job_error_and_timeout():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/history/err":

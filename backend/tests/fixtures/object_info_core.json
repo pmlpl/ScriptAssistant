@@ -769,7 +769,8 @@
     "model_name": [
      [
       "bbox/face_yolov8m.pt",
-      "bbox/hand_yolov8s.pt"
+      "bbox/hand_yolov8s.pt",
+      "bbox/yolov8n.pt"
      ]
     ]
    }
@@ -869,7 +870,9 @@
    "required": {
     "image": [
      [
-      "char_3_11.png"
+      "char_3_11.png",
+      "char_4_12.png",
+      "shot_666_1.png"
      ]
     ]
    }
@@ -885,27 +888,6 @@
   "name": "LoadImage",
   "display_name": "Load Image",
   "category": "image",
-  "output_node": false
- },
- "CLIPVisionLoader": {
-  "input": {
-   "required": {
-    "clip_name": [
-     [
-      "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"
-     ]
-    ]
-   }
-  },
-  "output": [
-   "CLIP_VISION"
-  ],
-  "output_name": [
-   "CLIP_VISION"
-  ],
-  "name": "CLIPVisionLoader",
-  "display_name": "CLIP Vision Loader",
-  "category": "loaders",
   "output_node": false
  },
  "IPAdapterModelLoader": {
@@ -1195,6 +1177,705 @@
   "name": "IPAdapterRegionalConditioning",
   "display_name": "IPAdapter Regional Conditioning",
   "category": "ipadapter/params",
+  "output_node": false
+ },
+ "BboxDetectorSEGS": {
+  "input": {
+   "required": {
+    "bbox_detector": [
+     "BBOX_DETECTOR"
+    ],
+    "image": [
+     "IMAGE"
+    ],
+    "threshold": [
+     "FLOAT",
+     {
+      "default": 0.5,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01
+     }
+    ],
+    "dilation": [
+     "INT",
+     {
+      "default": 10,
+      "min": -512,
+      "max": 512,
+      "step": 1
+     }
+    ],
+    "crop_factor": [
+     "FLOAT",
+     {
+      "default": 3.0,
+      "min": 1.0,
+      "max": 100,
+      "step": 0.1
+     }
+    ],
+    "drop_size": [
+     "INT",
+     {
+      "min": 1,
+      "max": 16384,
+      "step": 1,
+      "default": 10
+     }
+    ],
+    "labels": [
+     "STRING",
+     {
+      "multiline": true,
+      "default": "all"
+     }
+    ]
+   }
+  },
+  "output": [
+   "SEGS"
+  ],
+  "output_name": [
+   "SEGS"
+  ],
+  "name": "BboxDetectorSEGS",
+  "display_name": "BBOX Detector (SEGS)",
+  "category": "ImpactPack/Detector",
+  "output_node": false
+ },
+ "ImpactSEGSLabelFilter": {
+  "input": {
+   "required": {
+    "segs": [
+     "SEGS"
+    ],
+    "preset": [
+     [
+      "all",
+      "person"
+     ]
+    ],
+    "labels": [
+     "STRING",
+     {
+      "multiline": true
+     }
+    ]
+   }
+  },
+  "output": [
+   "SEGS",
+   "SEGS"
+  ],
+  "output_name": [
+   "filtered_SEGS",
+   "remained_SEGS"
+  ],
+  "name": "ImpactSEGSLabelFilter",
+  "display_name": "SEGS Filter (label)",
+  "category": "ImpactPack/Util",
+  "output_node": false
+ },
+ "ImpactSEGSOrderedFilter": {
+  "input": {
+   "required": {
+    "segs": [
+     "SEGS"
+    ],
+    "target": [
+     "COMBO",
+     {
+      "multiselect": false,
+      "options": [
+       "area(=w*h)",
+       "width",
+       "height",
+       "x1",
+       "y1",
+       "x2",
+       "y2",
+       "confidence",
+       "none"
+      ]
+     }
+    ],
+    "order": [
+     "BOOLEAN",
+     {
+      "default": true
+     }
+    ],
+    "take_start": [
+     "INT",
+     {
+      "default": 0,
+      "min": 0,
+      "max": 9223372036854775807,
+      "step": 1
+     }
+    ],
+    "take_count": [
+     "INT",
+     {
+      "default": 1,
+      "min": 0,
+      "max": 9223372036854775807,
+      "step": 1
+     }
+    ]
+   }
+  },
+  "output": [
+   "SEGS",
+   "SEGS"
+  ],
+  "output_name": [
+   "filtered_SEGS",
+   "remained_SEGS"
+  ],
+  "name": "ImpactSEGSOrderedFilter",
+  "display_name": "SEGS Filter (ordered)",
+  "category": "ImpactPack/Util",
+  "output_node": false
+ },
+ "ImpactSEGSPicker": {
+  "input": {
+   "required": {
+    "picks": [
+     "STRING",
+     {
+      "multiline": true
+     }
+    ],
+    "segs": [
+     "SEGS"
+    ]
+   }
+  },
+  "output": [
+   "SEGS"
+  ],
+  "output_name": [
+   "SEGS"
+  ],
+  "name": "ImpactSEGSPicker",
+  "display_name": "SEGS Picker",
+  "category": "ImpactPack/Util",
+  "output_node": false
+ },
+ "IPAdapterCombineParams": {
+  "input": {
+   "required": {
+    "params_1": [
+     "IPADAPTER_PARAMS"
+    ],
+    "params_2": [
+     "IPADAPTER_PARAMS"
+    ]
+   },
+   "optional": {
+    "params_3": [
+     "IPADAPTER_PARAMS"
+    ],
+    "params_4": [
+     "IPADAPTER_PARAMS"
+    ],
+    "params_5": [
+     "IPADAPTER_PARAMS"
+    ]
+   }
+  },
+  "output": [
+   "IPADAPTER_PARAMS"
+  ],
+  "output_name": [
+   "IPADAPTER_PARAMS"
+  ],
+  "name": "IPAdapterCombineParams",
+  "display_name": "IPAdapter Combine Params",
+  "category": "ipadapter/params",
+  "output_node": false
+ },
+ "IPAdapterFromParams": {
+  "input": {
+   "required": {
+    "model": [
+     "MODEL"
+    ],
+    "ipadapter": [
+     "IPADAPTER"
+    ],
+    "ipadapter_params": [
+     "IPADAPTER_PARAMS"
+    ],
+    "combine_embeds": [
+     [
+      "concat",
+      "add",
+      "subtract",
+      "average",
+      "norm average"
+     ]
+    ],
+    "embeds_scaling": [
+     [
+      "V only",
+      "K+V"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ],
+  "output_name": [
+   "MODEL"
+  ],
+  "name": "IPAdapterFromParams",
+  "display_name": "IPAdapter From Params",
+  "category": "ipadapter/params",
+  "output_node": false
+ },
+ "VAELoader": {
+  "input": {
+   "required": {
+    "vae_name": [
+     [
+      "wan_2.1_vae.safetensors",
+      "ae.safetensors"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "VAE"
+  ],
+  "output_name": [
+   "VAE"
+  ],
+  "name": "VAELoader",
+  "display_name": "Load VAE",
+  "category": "loaders",
+  "output_node": false
+ },
+ "UNETLoader": {
+  "input": {
+   "required": {
+    "unet_name": [
+     [
+      "wan2.1_fun_camera_v1.1_1.3B_bf16.safetensors",
+      "wan2.1_t2v_1.3B_fp16.safetensors"
+     ]
+    ],
+    "weight_dtype": [
+     [
+      "default",
+      "fp8_e4m3fn",
+      "fp8_e4m3fn_fast",
+      "fp8_e5m2"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ],
+  "output_name": [
+   "MODEL"
+  ],
+  "name": "UNETLoader",
+  "display_name": "Load Diffusion Model",
+  "category": "loaders",
+  "output_node": false
+ },
+ "ModelSamplingSD3": {
+  "input": {
+   "required": {
+    "model": [
+     "MODEL"
+    ],
+    "shift": [
+     "FLOAT",
+     {
+      "default": 3.0,
+      "min": 0.0,
+      "max": 100.0,
+      "step": 0.01
+     }
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ],
+  "output_name": [
+   "MODEL"
+  ],
+  "name": "ModelSamplingSD3",
+  "display_name": "ModelSamplingSD3",
+  "category": "model_patches",
+  "output_node": false
+ },
+ "CLIPLoader": {
+  "input": {
+   "required": {
+    "clip_name": [
+     [
+      "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+      "anything-v5"
+     ]
+    ],
+    "type": [
+     [
+      "stable",
+      "clip",
+      "l",
+      "t5",
+      "wan"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "CLIP"
+  ],
+  "output_name": [
+   "CLIP"
+  ],
+  "name": "CLIPLoader",
+  "display_name": "Load CLIP",
+  "category": "loaders",
+  "output_node": false
+ },
+ "CLIPVisionLoader": {
+  "input": {
+   "required": {
+    "clip_name": [
+     [
+      "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
+      "clip_vision_h.safetensors"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "CLIP_VISION"
+  ],
+  "output_name": [
+   "CLIP_VISION"
+  ],
+  "name": "CLIPVisionLoader",
+  "display_name": "Load CLIP Vision",
+  "category": "loaders",
+  "output_node": false
+ },
+ "CLIPVisionEncode": {
+  "input": {
+   "required": {
+    "clip_vision": [
+     "CLIP_VISION"
+    ],
+    "image": [
+     "IMAGE"
+    ],
+    "crop": [
+     [
+      "center",
+      "none"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "CLIP_VISION_OUTPUT"
+  ],
+  "output_name": [
+   "CLIP_VISION_OUTPUT"
+  ],
+  "name": "CLIPVisionEncode",
+  "display_name": "CLIP Vision Encode",
+  "category": "clip_vision",
+  "output_node": false
+ },
+ "WanCameraEmbedding": {
+  "input": {
+   "required": {
+    "camera_pose": [
+     "COMBO",
+     {
+      "multiselect": false,
+      "options": [
+       "Static",
+       "Pan Up",
+       "Pan Down",
+       "Pan Left",
+       "Pan Right",
+       "Zoom In",
+       "Zoom Out",
+       "Anti Clockwise (ACW)",
+       "ClockWise (CW)"
+      ]
+     }
+    ],
+    "width": [
+     "INT",
+     {
+      "default": 832,
+      "min": 16,
+      "max": 16384,
+      "step": 16
+     }
+    ],
+    "height": [
+     "INT",
+     {
+      "default": 480,
+      "min": 16,
+      "max": 16384,
+      "step": 16
+     }
+    ],
+    "length": [
+     "INT",
+     {
+      "default": 81,
+      "min": 1,
+      "max": 16384,
+      "step": 4
+     }
+    ]
+   },
+   "optional": {
+    "speed": [
+     "FLOAT",
+     {
+      "default": 1.0,
+      "min": 0.0,
+      "max": 10.0,
+      "step": 0.01
+     }
+    ],
+    "fx": [
+     "FLOAT",
+     {
+      "default": 0.0,
+      "min": -1000.0,
+      "max": 1000.0,
+      "step": 0.01
+     }
+    ],
+    "fy": [
+     "FLOAT",
+     {
+      "default": 0.0,
+      "min": -1000.0,
+      "max": 1000.0,
+      "step": 0.01
+     }
+    ],
+    "cx": [
+     "FLOAT",
+     {
+      "default": 0.0,
+      "min": -1000.0,
+      "max": 1000.0,
+      "step": 0.01
+     }
+    ],
+    "cy": [
+     "FLOAT",
+     {
+      "default": 0.0,
+      "min": -1000.0,
+      "max": 1000.0,
+      "step": 0.01
+     }
+    ]
+   }
+  },
+  "output": [
+   "CAMERA_EMBEDDING",
+   "INT",
+   "INT",
+   "INT"
+  ],
+  "output_name": [
+   "camera_embedding",
+   "width",
+   "height",
+   "length"
+  ],
+  "name": "WanCameraEmbedding",
+  "display_name": "Wan Camera Embedding",
+  "category": "video",
+  "output_node": false
+ },
+ "WanCameraImageToVideo": {
+  "input": {
+   "required": {
+    "positive": [
+     "CONDITIONING"
+    ],
+    "negative": [
+     "CONDITIONING"
+    ],
+    "vae": [
+     "VAE"
+    ],
+    "width": [
+     "INT",
+     {
+      "default": 832,
+      "min": 16,
+      "max": 16384,
+      "step": 16
+     }
+    ],
+    "height": [
+     "INT",
+     {
+      "default": 480,
+      "min": 16,
+      "max": 16384,
+      "step": 16
+     }
+    ],
+    "length": [
+     "INT",
+     {
+      "default": 81,
+      "min": 1,
+      "max": 16384,
+      "step": 4
+     }
+    ],
+    "batch_size": [
+     "INT",
+     {
+      "default": 1,
+      "min": 1,
+      "max": 4096
+     }
+    ]
+   },
+   "optional": {
+    "clip_vision_output": [
+     "CLIP_VISION_OUTPUT"
+    ],
+    "start_image": [
+     "IMAGE"
+    ],
+    "camera_conditions": [
+     "CAMERA_EMBEDDING"
+    ]
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
+  ],
+  "output_name": [
+   "positive",
+   "negative",
+   "latent"
+  ],
+  "name": "WanCameraImageToVideo",
+  "display_name": "Wan Camera Image to Video",
+  "category": "video",
+  "output_node": false
+ },
+ "CreateVideo": {
+  "input": {
+   "required": {
+    "images": [
+     "IMAGE"
+    ],
+    "fps": [
+     "FLOAT",
+     {
+      "default": 30.0,
+      "min": 1.0,
+      "max": 120.0,
+      "step": 1.0
+     }
+    ]
+   },
+   "optional": {
+    "audio": [
+     "AUDIO"
+    ],
+    "bit_depth": [
+     [
+      "8",
+      "16"
+     ]
+    ],
+    "color_space": [
+     [
+      "SD",
+      "HDR"
+     ]
+    ],
+    "chroma_subsampling": [
+     [
+      "4:4:4",
+      "4:2:0"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "VIDEO"
+  ],
+  "output_name": [
+   "VIDEO"
+  ],
+  "name": "CreateVideo",
+  "display_name": "Create Video",
+  "category": "video",
+  "output_node": false
+ },
+ "SaveVideo": {
+  "input": {
+   "required": {
+    "video": [
+     "VIDEO"
+    ],
+    "filename_prefix": [
+     "STRING",
+     {
+      "default": "video/ComfyUI"
+     }
+    ],
+    "format": [
+     "COMFY_DYNAMICCOMBO_V3",
+     {
+      "options": [
+       "auto",
+       "mp4",
+       "mkv",
+       "webm"
+      ]
+     }
+    ]
+   },
+   "optional": {
+    "codec": [
+     "COMFY_DYNAMICCOMBO_V3"
+    ]
+   }
+  },
+  "output": [
+   "VIDEO"
+  ],
+  "output_name": [
+   "video"
+  ],
+  "name": "SaveVideo",
+  "display_name": "Save Video",
+  "category": "video",
   "output_node": false
  }
 }

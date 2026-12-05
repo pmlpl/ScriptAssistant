@@ -37,7 +37,7 @@ def test_inject_character_ref_chains_two_references():
     loads = [nid for nid, n in graph.items() if n["class_type"] == "LoadImage"]
     assert len(applies) == 2 and len(loads) == 2
     assert {graph[i]["inputs"]["image"] for i in loads} == {"su.png", "lin.png"}
-    assert all(graph[i]["inputs"]["weight"] == 0.55 for i in applies)
+    assert all(graph[i]["inputs"]["weight"] == 0.4 for i in applies)
     # 链尾接给采样/修脸节点
     tail = graph["7"]["inputs"]["model"]
     assert tail[0] in applies

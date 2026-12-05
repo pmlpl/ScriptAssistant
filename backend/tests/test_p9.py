@@ -74,8 +74,15 @@ async def test_model_inventory_reads_loader_enums(fake_comfy):
         "ip-adapter-plus-face_sdxl_vit-h.safetensors",
         "ip-adapter-plus_sdxl_vit-h.safetensors",
     ]
-    assert models["clip_vision"] == ["CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors"]
-    assert models["ultralytics_bbox"] == ["bbox/face_yolov8m.pt", "bbox/hand_yolov8s.pt"]
+    assert models["clip_vision"] == [
+        "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
+        "clip_vision_h.safetensors",
+    ]
+    assert models["ultralytics_bbox"] == [
+        "bbox/face_yolov8m.pt",
+        "bbox/hand_yolov8s.pt",
+        "bbox/yolov8n.pt",
+    ]
     assert models["upscale_models"] == []  # COMBO 空列表 = 没装放大模型
 
 
@@ -172,6 +179,17 @@ async def test_inspect_environment_reports_gap_for_missing_person_model(
     from app.config import settings
     from app.comfy import templates as templates_mod
 
+    class _NoPersonModel(fakes.FakeComfy):
+        """只有脸/手检测模型的环境（P10 装 yolov8n.pt 之前的状态）。"""
+
+        async def object_info(self):
+            oi = await super().object_info()
+            oi["UltralyticsDetectorProvider"]["input"]["required"]["model_name"][0] = [
+                "bbox/face_yolov8m.pt",
+                "bbox/hand_yolov8s.pt",
+            ]
+            return oi
+
     packs = tmp_path / "custom_nodes" / "ComfyUI-Impact-Pack"
     packs.mkdir(parents=True)
     monkeypatch.setattr(settings, "comfyui_dir", str(tmp_path), raising=False)
@@ -179,7 +197,7 @@ async def test_inspect_environment_reports_gap_for_missing_person_model(
 
     async with db_session_factory() as db:
         project = await _project(db)
-        out = await env.inspect_environment(db, project, fake_comfy)
+        out = await env.inspect_environment(db, project, _NoPersonModel())
 
     assert "RTX 3060" in out["gpu"]["name"]
     assert out["gpu"]["vram_total_gb"] == 6.0
@@ -188,6 +206,25 @@ async def test_inspect_environment_reports_gap_for_missing_person_model(
     assert any("人物检测模型" in g for g in out["gaps"])
     assert any("IP-Adapter" in c for c in out["can_do"])
     assert out["project"]["character_refs"] == []
+
+
+@pytest.mark.asyncio
+async def test_inspect_environment_has_no_person_gap_once_model_installed(
+    db_session_factory, fake_comfy, tmp_path, monkeypatch
+):
+    """P10 装了通用检测模型后，「缺人物检测模型」这条缺口就该消失。"""
+    from app.config import settings
+    from app.comfy import templates as templates_mod
+
+    monkeypatch.setattr(settings, "comfyui_dir", str(tmp_path), raising=False)
+    monkeypatch.setattr(templates_mod, "WORKFLOWS_DIR", tmp_path / "workflows")
+
+    async with db_session_factory() as db:
+        project = await _project(db)
+        out = await env.inspect_environment(db, project, fake_comfy)
+
+    assert "bbox/yolov8n.pt" in out["models"]["ultralytics_bbox"]
+    assert not any("人物检测模型" in g for g in out["gaps"])
 
 
 @pytest.mark.asyncio

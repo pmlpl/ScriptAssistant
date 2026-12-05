@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -20,9 +21,11 @@ MODES = tuple(BUILDERS)  # txt2img / hires / hires_regions
 
 
 def infer_mode(graph: dict[str, Any] | None) -> str:
-    """从节点图推断模式：有区域合并 → hires_regions；有放大 → hires；否则 txt2img。"""
+    """从节点图推断模式：动态人物 mask → hires_regions → hires → txt2img。"""
     nodes = graph or {}
     classes = {str(n.get("class_type")) for n in nodes.values() if isinstance(n, dict)}
+    if "UltralyticsDetectorProvider" in classes and "IPAdapterRegionalConditioning" in classes:
+        return "dynamic_mask"
     if "ConditioningCombine" in classes and "ConditioningSetArea" in classes:
         return "hires_regions"
     if "LatentUpscaleBy" in classes or "ImageUpscaleWithModel" in classes:
@@ -145,6 +148,39 @@ async def update_workflow(
     return wf
 
 
+async def refresh_lock_defaults(db: AsyncSession) -> int:
+    """P14：把已启用 dynamic_mask 资产里烘死的旧锁脸参数按新默认重渲一遍。
+
+    builder.py 改 image_weight/weight_type 默认值只影响新建/重建；已 active 的资产
+    存的是成品 graph（graph 列），得重建才生效。幂等：只重渲 weight_type 仍是旧默认
+    "linear" 的图，重渲后变 "composition"，下次启动不再命中、不重复写、不 bump version。
+    """
+    rows = list(
+        (
+            await db.execute(
+                select(Workflow).where(
+                    Workflow.mode == "dynamic_mask", Workflow.status == "active"
+                )
+            )
+        ).scalars().all()
+    )
+    changed = 0
+    for wf in rows:
+        stale = any(
+            isinstance(n, dict)
+            and n.get("class_type") == "IPAdapterRegionalConditioning"
+            and (n.get("inputs") or {}).get("weight_type") == "linear"
+            for n in (wf.graph or {}).values()
+        )
+        if not stale:
+            continue
+        wf.graph = build_graph(dict(wf.spec or {}), wf.mode)
+        changed += 1
+    if changed:
+        await db.flush()
+    return changed
+
+
 async def set_active(db: AsyncSession, wf: Workflow, active: bool = True) -> Workflow:
     """启用/停用：同 (scope, kind, mode) 互斥，先停兄弟再启用本份。"""
     scope = wf.project_id
@@ -195,30 +231,80 @@ async def delete_workflow(db: AsyncSession, wf: Workflow) -> None:
     await db.flush()
 
 
+async def _dynamic_refs_exist(db: AsyncSession, project_id: int, wf: Workflow) -> bool:
+    """dynamic_mask 资产能不能用：它把两张角色参考图**烘进图里**了。
+
+    角色还没出 portrait 时，图里的 char_{角色id}_{资产id}.png 不存在 → 提交必然失败。
+    这种资产直接跳过（退到 hires_regions），不要让整个镜头出不了图。
+    """
+    from app.models.tables import Asset
+
+    refs = [str(r) for r in ((wf.spec or {}).get("char_refs") or []) if r]
+    if not refs:
+        return False
+    for ref in refs:
+        name = Path(ref).stem  # char_42_129
+        parts = name.split("_")
+        if len(parts) != 3 or parts[0] != "char":
+            return False
+        asset = await db.get(Asset, int(parts[2]))
+        if asset is None or asset.project_id != project_id:
+            return False
+    return True
+
+
 async def resolve_for_generation(
-    db: AsyncSession, project_id: int, kind: str, people: int = 0
+    db: AsyncSession, project_id: int, kind: str, people: int = 0,
+    wide_shot: bool = False,
 ) -> Workflow | None:
-    """出图解析：项目 active 优先于全局；按人数选模式，再退到任意 active。"""
-    need = "hires_regions" if people >= 2 else "hires"
-    want_modes = [need, "hires", "txt2img"]
-    for scope in (project_id, None):
-        for mode in want_modes:
-            q = (
-                select(Workflow)
-                .where(
-                    Workflow.kind == kind,
-                    Workflow.mode == mode,
-                    Workflow.status == "active",
-                )
-                .order_by(Workflow.id.desc())
-                .limit(1)
+    """出图解析：项目 active 优先于全局；按人数选模式，再退到任意 active。
+
+    双人镜（people>=2）优先 dynamic_mask（它就是 hires_regions 的升级版：多了按人分块的
+    IP-Adapter 区域条件），没有才退 hires_regions；dynamic_mask 的参考图不存在时跳过它。
+
+    P13.6：双人远景/全景不走区域模板（纵深场景被左右对半切裁掉人物），wide_shot=True 时
+    把区域模式从候选里去掉，直接选单段 hires。
+    """
+    if people >= 2:
+        # 默认顺序：wide shot 优先单段 hires（区域模板会把纵深场景裁到边框）
+        if wide_shot:
+            want_modes = ["hires", "dynamic_mask", "hires_regions"]
+        else:
+            want_modes = ["dynamic_mask", "hires_regions", "hires"]
+    else:
+        want_modes = ["hires"]
+    want_modes += ["txt2img"]
+
+    # P13.6：wide shot 优先保证「单段 hires 跨 scope 兜底」，所以按 mode 优先遍历；
+    # 非 wide shot 仍保持项目级优先（同 scope 内按 mode 优先级）。
+    scopes = [project_id, None]
+    if wide_shot:
+        order = [(scope, mode) for mode in want_modes for scope in scopes]
+    else:
+        order = [(scope, mode) for scope in scopes for mode in want_modes]
+
+    for scope, mode in order:
+        q = (
+            select(Workflow)
+            .where(
+                Workflow.kind == kind,
+                Workflow.mode == mode,
+                Workflow.status == "active",
             )
-            q = q.where(Workflow.project_id.is_(None)) if scope is None else q.where(
-                Workflow.project_id == scope
-            )
-            row = await db.scalar(q)
-            if row is not None:
-                return row
+            .order_by(Workflow.id.desc())
+            .limit(1)
+        )
+        q = q.where(Workflow.project_id.is_(None)) if scope is None else q.where(
+            Workflow.project_id == scope
+        )
+        row = await db.scalar(q)
+        if row is None:
+            continue
+        if row.mode == "dynamic_mask" and not await _dynamic_refs_exist(
+            db, project_id, row
+        ):
+            continue  # 参考图还没出（角色没 portrait）→ 跳过这份资产
+        return row
     return None
 
 
@@ -299,6 +385,7 @@ __all__ = [
     "infer_mode",
     "list_workflows",
     "resolve_for_generation",
+    "refresh_lock_defaults",
     "seed_from_files",
     "set_active",
     "summarize",

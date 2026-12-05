@@ -62,5 +62,6 @@ def test_compression_does_not_regress():
         )
     )
     # P2.5 压缩后基线 1121；P3 split +image_prompt_en 实测 1188；P4 clarify 扩三 topic
-    # （script / shot:{id} 的行为与 schema）实测 1482，阈值按功能扩容同步放宽
-    assert total < 1520, f"私有指令膨胀到 {total} 字符（P4 基线 1482，仅限有意扩容）"
+    # （script / shot:{id} 的行为与 schema）实测 1482；P11 要求角色负面词必须英文
+    # （中文负面词出图时被整条丢弃 = 没写约束）实测 1534，阈值按功能扩容同步放宽
+    assert total < 1560, f"私有指令膨胀到 {total} 字符（P11 基线 1534，仅限有意扩容）"

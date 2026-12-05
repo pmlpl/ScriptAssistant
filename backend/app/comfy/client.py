@@ -247,7 +247,13 @@ class ComfyClient:
                         details=_job_error_details(status),
                     )
                 images: list[ImageRef] = []
-                for out in (record.get("outputs") or {}).values():
+                # 按节点 id **从大到小**取图：多段工作流（dynamic_mask 的阶段 1 预览 12 /
+                # 阶段 2 成图 59）里，最终产出是 id 最大的那个输出节点，取第一张才是最终图。
+                outputs = record.get("outputs") or {}
+                for node_id in sorted(
+                    outputs.keys(), key=lambda k: int(k) if str(k).isdigit() else -1, reverse=True
+                ):
+                    out = outputs.get(node_id) or {}
                     for img in out.get("images") or []:
                         if img.get("filename"):
                             images.append(img)
