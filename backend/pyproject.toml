@@ -14,6 +14,8 @@ dependencies = [
     "aiosqlite>=0.22.1",
     "httpx>=0.27",
     "python-multipart>=0.0.9",
+    # P12-A 漫剧成片：edge-tts 微软在线音色（配音）；失败时退回 Windows 自带 SAPI
+    "edge-tts>=7.0",
 ]
 
 [dependency-groups]

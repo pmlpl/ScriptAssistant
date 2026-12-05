@@ -29,9 +29,26 @@ from tests.test_exporter import _project_fully_prepared
         "查完把安装方案给我确认，我同意后你再执行。",
         "chat",
     ),
+    # P13 走查翻车句：「产出」此前不在动词表里，被判成 chat，助手空承诺了四轮
+    ("产出剧本吧", "expand"),
+    # 「扩写」在 _REVISE 动词表里：已有剧本时归修订（既有设计；无剧本时归 expand）
+    ("现在扩写", "revise"),
+    # P13 走查翻车句：「创作角色」此前命中扩写动词 +「角色」被当泛化词，弹了扩写确认卡
+    ("创作角色", "extract"),
+    ("开始创作角色", "extract"),
+    ("提取角色", "extract"),
+    ("产出角色内容", "extract"),
+    ("怎么提取角色", "chat"),
+    ("什么是角色卡", "chat"),
 ])
 def test_classify_intents(text, expected):
     assert classify(text, has_script=True)["intent"] == expected
+
+
+def test_classify_extract_always_needs_confirm():
+    """extract 会覆盖 characters 表，必须弹确认卡；问句（怎么/什么是）仍走 chat。"""
+    r = classify("提取角色", has_script=True)
+    assert r == {"intent": "extract", "needs_confirm": True, "generic": False}
 
 
 def test_classify_question_about_revision_needs_confirm():
@@ -167,5 +184,13 @@ async def test_export_contains_video_plan_files(client, seeded_templates, fake_c
     report = json.loads(zf.read("report.json"))
     assert report["video_plan"] == {
         "voice_lines": 3, "total_duration_sec": 12.0,
-        "files": ["voice_script.md", "edit_plan.json", "subtitles.srt"],
+        "files": ["voice_script.md", "edit_plan.json", "subtitles.srt", "video_prompts.json"],
     }
+
+    # P14 素材包：只列已出图镜（首镜 S01_01），缺图镜进 skipped_placeholders
+    vp = json.loads(zf.read("video_prompts.json"))
+    assert vp["shot_count"] == 1
+    assert [s["label"] for s in vp["shots"]] == ["S01_01"]
+    assert vp["shots"][0]["first_frame"] == "shots/S01_01.png"
+    assert vp["shots"][0]["motion"] and vp["shots"][0]["negative"]
+    assert vp["skipped_placeholders"] == ["S01_02", "S02_01"]

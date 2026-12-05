@@ -33,7 +33,7 @@ cd backend && LLM_BASE_URL=http://127.0.0.1:9999/v1 LLM_API_KEY=mock uv run uvic
 测试（全程零成本，不碰真实 LLM / ComfyUI）：
 
 ```bash
-cd backend && uv run pytest -q        # 当前 250 passed / 250
+cd backend && uv run pytest -q        # 当前 308 passed / 308
 ```
 
 ## 一键导入样例数据
@@ -88,7 +88,7 @@ DATABASE_URL=mysql+asyncmy://root:123456@127.0.0.1:3306/script_assistant_demo?ch
 ## 目录
 
 ```
-backend/     FastAPI 应用（app/routers 服务层、tests/ 250 条、workflows/ 出图模板、scripts/ 工具脚本、seed/ 样例数据）
+backend/     FastAPI 应用（app/routers 服务层、tests/ 297 条、workflows/ 出图模板、scripts/ 工具脚本、seed/ 样例数据）
 frontend/    Vue3 工作台（src/views 两页面、src/components 三栏、src/stores 状态、src/api SSE 解析）
 docs/        全部设计与实施文档（事实源在代码，文档是同步快照）
 output/      验收归档（缓存命中日志等）

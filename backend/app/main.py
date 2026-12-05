@@ -11,6 +11,7 @@ from app.forge.forge import Forge
 from app.routers import (
     characters,
     comfy,
+    flows,
     generate,
     installs,
     projects,
@@ -30,6 +31,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # P5.1：把 backend/workflows/*.json 幂等导入为全局工作流资产（首发迁移）
     async with SessionLocal() as db:
         await workflow_assets.seed_from_files(db)
+        # P14：已启用 dynamic_mask 资产里烘死的旧锁脸参数（0.85/linear）按新默认重渲（幂等）
+        await workflow_assets.refresh_lock_defaults(db)
         await db.commit()
     # LLM 配置：设置页保存的 app_settings 优先，.env 兜底（P4.5）
     async with SessionLocal() as db:
@@ -60,6 +63,7 @@ app.include_router(generate.router, prefix="/api")
 app.include_router(settings_router.router, prefix="/api")
 app.include_router(workflows.router, prefix="/api")
 app.include_router(installs.router, prefix="/api")
+app.include_router(flows.router, prefix="/api")
 
 
 @app.get("/api/health")

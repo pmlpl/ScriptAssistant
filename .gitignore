@@ -17,6 +17,8 @@ dist/
 
 # AI 助手本地记忆与截图缓存（个人笔记，不入库）
 .workbuddy/
+.workbuddy-ai/
+.zcode/
 .screenshots/
 
 # 运行产物
@@ -27,6 +29,8 @@ backend/data/assets/*
 # P3 工坊样图（验收后即清理，不入库）
 backend/data/forge_samples/*
 !backend/data/forge_samples/.gitkeep
+# P12 时代渲染的成片/片段（mp4 产物，P14 已删视频功能 → 孤儿产物，不入库）
+backend/data/renders/
 
 # 排查/调试临时产物（用完即删，不该出现在仓库里）
 *.log

@@ -107,6 +107,78 @@ P8 之前，助手只能按「模板 + 参数」出图；P9 给它四个新工�
 
 自构图里 `LoadImage` 的 `image` 写 `char_{角色id}_{资产id}.png`（`inspect_environment` 的 `comfy_input_name` 给的就是它），`submit_workflow` 会在提交前把对应资产上传到 ComfyUI input 目录——底稿资产还没上传过时也能直接跑。
 
+### P11 portrait 守卫（参考图必须忠实于角色卡）
+
+锁脸的前提是**参考图就是那个人**。参考图一旦跑偏，锁的就是另一个人——所以 portrait 的提示词要「守」着角色卡：
+
+| 守卫 | 做法 | 实测踩过的坑 |
+|---|---|---|
+| 发色 | **正向**加 Danbooru 式独立 tag（`black hair`），放在提示词最前面 | 负面挡颜色会**反向触发**：挡 brown 出棕发、挡 blonde 出金发、挡 white 出白发 |
+| 发型长度 | 负面挡冲突长度（短/及肩/长分别处理） | CLIP 不认 "waist-length hair"，真正起作用的是 "long hair" |
+| 画风 | 正向加 `anime screencap, soft shading`，负面加 `photorealistic, 3d render, thick painting` | 参考图跑成厚涂写实 → IP-Adapter 把这套画风整张带进镜头图 |
+| 构图 | 正向加 `headshot, face closeup, bust shot, facing front`，负面加 `full body, full length, standing, side view`；角色卡里的体型/腿/鞋词要**剥掉** | 角色卡里的「1.78m tall / slim figure」把 portrait 拉成全身像，脸太小没法当参考 |
+| 人数 | 负面加 `multiple people, two people, duplicate, twin, split image` | "symmetrical face" 会被 CLIP 理解成「两个对称的人」→ 出了双人构图 |
+| 背景 | 负面加 `complex background, gradient background, yellow background, outdoors` | 暖光 + 驼色外套 → 黄绿背景 |
+
+**三条反直觉的经验**（都写在 `prompt_factory._hair_guard` 的注释里）：
+
+1. **负面里不能出现任何颜色词**——CLIP 的负面绑定不稳：为了「黑发角色不许白发」而挡 white/silver/gray，结果林川出了白发线稿；挡 brown 出棕发、挡 blonde 出金发。颜色只能靠**正向**的 Danbooru tag 强化。
+2. **`clean lineart` 会把画风变成黑白线稿**——压写实靠 `photorealistic / 3d render / thick painting`，不靠 clean lineart。
+3. **中文负面词会被整条丢弃**——`english_tags` 只保留纯 ASCII；中文负面词等于没写，模型收不到任何约束（P11 把三个角色的中文负面词转成了英文）。
+
+另外：角色提示词生成（`SYSTEM_CHAR_PROMPT`）现在明确要求 `negative` 必须是纯英文，从源头堵住这个问题。
+
+### P10 dynamic_mask 模式（按人分块的动态 mask + 区域 IP-Adapter）
+
+P8 留下的「双人同图锁两张脸」在 P10 有了确定性的解法：**不是让模型手搓图，而是给 builder 加一个模式**（`forge/builder.py::build_dynamic_mask`）。
+
+它把两件事同时换掉：
+
+| P8 的做法 | 为什么不行 | dynamic_mask 的做法 |
+|---|---|---|
+| 两组参考串在一条 MODEL 链上（`IPAdapterAdvanced` 链式） | IP-Adapter 是**模型级**条件，两张参考互相稀释（男主修好、女主被带跑） | 每张参考图带**自己的 mask** 走 `IPAdapterRegionalConditioning` → `IPAdapterCombineParams` → `IPAdapterFromParams`（逐张应用，各自的注意力只在自己那块区域） |
+| 固定左右半幅 `attn_mask` | 在已经切开的画布上再切一次，跨中线的人物被切碎（崩坏 + 重影） | mask 来自**人物检测框**（yolov8n.pt 的 person 类），跟着人走，不切人 |
+
+关键节点链：
+
+```
+40 UltralyticsDetectorProvider(bbox/yolov8n.pt)
+41 BboxDetectorSEGS(threshold, dilation)         ← 框出每个人
+42 ImpactSEGSLabelFilter(labels="person")        ← 只留人
+43 ImpactSEGSOrderedFilter(target="x1", order=False)  ← 按画面从左到右排序
+44/45 ImpactSEGSPicker(picks="1"/"2")           ← 1-based；越界静默跳过
+46/47 SegsToCombinedMask                          ← 每人一块 mask
+48/49 LoadImage(参考图) → 50 IPAdapterUnifiedLoader(PLUS FACE)
+51/52 IPAdapterRegionalConditioning(image=各自参考图, mask=各自 mask, positive=各自那一半的角色文本)
+53 IPAdapterCombineParams → 54 IPAdapterFromParams → MODEL
+```
+
+**参考图 ↔ 人的对应是确定的**：靠 `ImpactSEGSOrderedFilter` 的 `target="x1"`（按左边框排序 = 画面从左到右），
+不靠检测返回顺序；参考图顺序 = 画面从左到右 = `prompt2`（左半）/`prompt3`（右半）的角色顺序。
+
+**两段采样**：
+
+1. 阶段 1 = `hires_regions` 那套（左右分栏区域采样，P4.9 验证过：单条 conditioning 写两个角色只会画一个）→ 出基础图；
+2. 阶段 2 = 以阶段 1 的**高清 latent** 为底，`denoise≈0.4` 低强度重采样，正向 = 全局提示词 + 每个人「自己的区域文本 × 自己的 mask」。
+
+`IPAdapterRegionalConditioning` 同时做两件事：文本 conditioning 按该人的 mask 加权（`conditioning_set_values` 写 mask），
+IP-Adapter 的注意力也只在该人区域（`attn_mask` 逐图生效）。
+
+**依赖与坑**：
+
+- 需要 `models/ultralytics/bbox/yolov8n.pt`（通用 COCO 模型，含 person 类）——**必须落 ComfyUI 实例目录**（见上文）。
+- **ultralytics ≥8.3 的模型需要 `omegaconf`**（P10 实机：节点报 `No module named 'omegaconf'`）。
+  adetailer 的老模型（face/hand_yolov8）不需要，所以 P6.1 装完 Impact Pack 没暴露这个坑。补装：`pip install omegaconf`（254KB，纯 Python，不用重启 ComfyUI）。
+- 图里 `LoadImage` 引用的参考图是**烘进图里**的（`char_{角色id}_{资产id}.png`），提交前由 `image_service.upload_graph_ref_images()` 补传到 ComfyUI input；图里已经有 IP-Adapter 节点时，P8 的 `inject_character_ref` 不再叠加（否则变成两条参考链）。
+
+### P12 本地生视频（Wan 2.1）——**P14 已整体撤出**
+
+P12 曾用 ComfyUI 原生 Wan 2.1 Fun Camera 1.3B 打通「静帧 → 运镜 → mp4」（6GB 靠 dynamic VRAM loading 顶住，单镜 2 秒 / 185 秒出片）。**P14 起本地视频整体从产品撤出**（动态漫画成片 + Wan 单镜都删了）：6GB 显存每镜只有 2 秒，拼起来仍是动态漫画，不是能用的视频；产品边界收为**做到生图**。
+
+**现在视频走哪**：不生成本地视频，改为导出**视频平台素材包**——`POST /projects/{id}/export` 包内的 `video_prompts.json`（逐镜首帧图 + 画面/运镜提示词 + 负面 + 时长），直接喂即梦 / 可灵 / LibTV 这类图生视频平台，由平台出片。运镜（分镜表 `camera_move`）映射为平台英文短句（推→slow push in / 移→tracking shot …），见 `services/exporter.py::_motion_prompt`。
+
+> 历史实现（Wan 节点链 / ffmpeg 拼接的 AAC 累积坑 / `asyncio.to_thread` 假死坑）都在 git 历史的 `video_service.py` / `build_dynamic_video` 里，需要时可翻回。已下载的 Wan 模型（13.34GB）不再被产品引用，可手动清理腾盘。
+
 ### 占位符约定（2026-12-01 P3 统一，原 docs/01 `{{w}}/{{h}}` 作废）
 | 占位符 | 含义 | 替换类型 |
 |---|---|---|
@@ -193,3 +265,5 @@ P8 之前，助手只能按「模板 + 参数」出图；P9 给它四个新工�
 | 2026-12-02 | P6.1 引入自定义节点：`ComfyUI-Impact-Pack` + `ComfyUI-Impact-Subpack`（装进 ComfyUI 自带 .venv，依赖 ultralytics/opencv 等）；检测模型 `models/ultralytics/bbox/{face_yolov8m,hand_yolov8s}.pt`；节点 `FaceDetailer` + `UltralyticsDetectorProvider` 已在 `/object_info` 可见；协议/校验逻辑不变（校验自动覆盖自定义节点） | 手指/脸崩需要修脸节点 |
 | 2026-12-02 | P6.2 新增 `ui_export.py` + `GET /workflows/{id}/ui.json`：把我们的 API 图转成桌面端能打开的 UI 格式（此前用户拖 API JSON 进 ComfyUI 直接报 `e is not iterable`）；真机验证节点/连线/widgets 全部对齐（Queue 通过） | 用户要在 ComfyUI 里打开我们产出的工作流 |
 | 2026-12-03 | **P9 自主决策层**：新增 `app/comfy/inspect.py`（只读事实：模型枚举 / 节点目录 / 图结构摘要）与 `app/services/environment_service.py`（inspect_environment / read_workflow / list_nodes / submit_workflow 五道护栏）；`installs._model_dest_dir()` 把检测模型改落 ComfyUI **实例**目录（Impact Subpack 只扫那里）；校验器补 COMBO 枚举校验；`ComfyError` 带结构化 `details`（node_errors） | 让助手自己看环境、判断缺口、自己重排工作流，解决 P8 遗留的「双人两张脸锁不住」 |
+| 2026-12-03 | **P10 dynamic_mask 模式**：`forge/builder.py` 新增 `build_dynamic_mask()`（检测框出每个人 → 每人一块 mask + 一张参考图的区域 IP-Adapter 条件 → 低强度重采样）；`wait()` 改为按节点 id 从大到小取图（多段工作流取最终产出）；`image_service.upload_graph_ref_images()` 提交前补传图里烘进去的参考图；`build_workflow`/`/workflows` 放开 `mode=dynamic_mask` | 补上 P8 的结构缺口：让「一张图锁两张脸」有确定性的做法 |
+| 2026-12-04 | **P14 割视频 + 锁脸参数**：`build_dynamic_video` / `_camera_pose` 删除（本地视频撤出，见上节）；`build_dynamic_mask` 锁脸默认 `image_weight` 0.85→**0.65**、`weight_type` linear→**style transfer**（旧值把参考图画风连脸推进镜头，盖掉项目日系风；`composition` 不在本节点合法枚举内，真机只有 `["linear","style transfer"]`）；新增 `workflow_assets.refresh_lock_defaults()` 启动时幂等重渲已启用 dynamic_mask 资产的旧 graph | 产品收为「做到生图」；双人锁脸「像别人/画风漂」的最后一刀 |

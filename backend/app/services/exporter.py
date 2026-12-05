@@ -5,6 +5,7 @@
 供剪辑时间线（edit_plan.json）按文件名对位；占位清单写进 report.json 与 storyboard.md。
 P5（2026-12-02）：zip 内新增 voice_script.md（配音脚本）/ edit_plan.json（剪辑时间线）/
 subtitles.srt（字幕），全部由 shots 字段纯派生、零 LLM；图生视频 / TTS / BGM 的生成动作仍在边界外。
+P14（2026-12-04）：再增 video_prompts.json（生视频平台素材包：逐镜首帧图 + 画面/运镜提示词），喂即梦/可灵。
 zip 落系统临时目录，由路由层流式发送、发送完删除（不留盘，文件卫生）。
 全异步（SQLAlchemy 2 async）：一次查询取齐数据，zip 构建为纯 CPU/磁盘。
 """
@@ -187,6 +188,40 @@ def _cues(dialogue: str) -> list[tuple[str, str]]:
     return [c for c in (_speak(ln) for ln in (dialogue or "").splitlines() if ln.strip()) if c[1]]
 
 
+# P14 素材包：运镜中文 → 给生视频平台的英文自然语言短句（按序匹配，首个命中即用）。
+# 注意区分 摇（pan，原地转）/ 移（tracking，机位平移）/ 跟（follow），比 Wan 枚举更贴合平台语义。
+_MOTION_PHRASES: list[tuple[str, str]] = [
+    ("固定", "static camera"),
+    ("静止", "static camera"),
+    ("推", "slow push in"),
+    ("拉", "slow pull back"),
+    ("摇", "pan"),
+    ("移", "tracking shot"),
+    ("跟", "follow shot"),
+    ("升", "crane up"),
+    ("降", "crane down"),
+    ("环", "orbiting move"),
+]
+
+
+def _motion_prompt(camera_move: str | None) -> str:
+    """分镜表的运镜（中文）→ 给即梦/可灵这类图生视频平台的英文运镜短句。纯映射、零 LLM。"""
+    text = (camera_move or "").strip()
+    if not text:
+        return "static camera"
+    for key, phrase in _MOTION_PHRASES:
+        if key in text:
+            return phrase
+    return "static camera"
+
+
+# 素材包通用负面词：给生视频平台直接粘贴（画面瑕疵 / 变形 / 水印 / 多人肢体）。
+_VIDEO_NEGATIVE = (
+    "overexposed, low quality, worst quality, blurry, deformed, distorted body, "
+    "extra limbs, text, watermark, logo"
+)
+
+
 def _timeline(data: dict) -> list[dict]:
     """按分镜序铺时间线（每镜 duration_sec，缺省 4s），每镜内多条台词均分时长。纯派生、零 LLM。"""
     t = 0.0
@@ -204,6 +239,7 @@ def _timeline(data: dict) -> list[dict]:
                 cue_rows.append({"speaker": speaker, "text": text, "start": cs, "end": ce})
             rows.append({
                 "index": idx,
+                "shot_id": shot.id,
                 "label": shot_label(sc.seq, shot.seq),
                 "file": f"shots/{shot_label(sc.seq, shot.seq)}.png",
                 "scene_seq": sc.seq,
@@ -213,6 +249,8 @@ def _timeline(data: dict) -> list[dict]:
                 "duration_sec": dur,
                 "shot_size": shot.shot_size,
                 "camera_move": shot.camera_move,
+                "image_prompt_en": shot.image_prompt_en,
+                "motion_prompt": _motion_prompt(shot.camera_move),
                 "transition": shot.transition,
                 "sfx": shot.sfx,
                 "emotion": shot.emotion,
@@ -277,6 +315,44 @@ def edit_plan_json(data: dict, project: Project) -> str:
         "placeholders": [r["label"] for r in rows if not r["has_image"]],
     }
     return json.dumps(plan, ensure_ascii=False, indent=2)
+
+
+def video_prompts_json(data: dict, project: Project) -> str:
+    """P14 素材包：逐镜「首帧图 + 运镜/画面提示词 + 负面 + 时长 + 台词」，喂图生视频平台。
+
+    **只列已出图的镜头**——平台图生视频吃首帧，1×1 灰占位喂进去只会出废片，
+    缺图镜在这里跳过、在 report.json 的 placeholders 里留痕。纯派生、零 LLM。
+    """
+    sv: ScriptVersion = data["script"]
+    rows = _timeline(data)
+    items: list[dict] = []
+    skipped: list[str] = []
+    for r in rows:
+        if not r["has_image"]:
+            skipped.append(r["label"])
+            continue
+        img = (r.get("image_prompt_en") or "").strip()
+        motion = r["motion_prompt"]
+        prompt = f"{img}, {motion}" if img else motion
+        items.append({
+            "label": r["label"],
+            "first_frame": r["file"],
+            "prompt": prompt,
+            "image_prompt_en": img,
+            "motion": motion,
+            "negative": _VIDEO_NEGATIVE,
+            "duration_sec": r["duration_sec"],
+            "dialogue": " ".join(c["text"] for c in r["cues"]),
+        })
+    out = {
+        "project": {"id": project.id, "name": project.name},
+        "script_version": sv.version,
+        "note": "逐镜喂图生视频平台：首帧图在 shots/ 下，prompt 已含画面与运镜，可按平台需要再调。",
+        "shot_count": len(items),
+        "skipped_placeholders": skipped,
+        "shots": items,
+    }
+    return json.dumps(out, ensure_ascii=False, indent=2)
 
 
 def _ts(sec: float) -> str:
@@ -349,18 +425,19 @@ def build_zip(data: dict, project: Project, out_path: Path) -> dict:
                 report["missing_ref_characters"].append(c.name)
             report["characters"].append(entry)
 
-        # P5 视频化衔接三件套（纯派生零 LLM）：配音脚本 / 剪辑时间线 / 字幕
+        # P5 视频化衔接三件套 + P14 生视频平台素材包（纯派生零 LLM）
         timeline = _timeline(data)
         cue_total = sum(len(r["cues"]) for r in timeline)
         report["video_plan"] = {
             "voice_lines": cue_total,
             "total_duration_sec": timeline[-1]["end"] if timeline else 0.0,
-            "files": ["voice_script.md", "edit_plan.json", "subtitles.srt"],
+            "files": ["voice_script.md", "edit_plan.json", "subtitles.srt", "video_prompts.json"],
         }
         zf.writestr("report.json", json.dumps(report, ensure_ascii=False, indent=2))
         zf.writestr("voice_script.md", voice_script_md(data, project))
         zf.writestr("edit_plan.json", edit_plan_json(data, project))
         zf.writestr("subtitles.srt", subtitles_srt(data))
+        zf.writestr("video_prompts.json", video_prompts_json(data, project))
     return report
 
 
