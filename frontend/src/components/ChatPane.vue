@@ -29,7 +29,7 @@ async function scrollToBottom() {
 // 消息条数变化 + 流式 token 增长都触发；用户上滚后不强行拽回
 watch([() => wb.chat.length, lastText], () => scrollToBottom())
 watch(
-  [() => wb.clarifyPending?.question, () => wb.confirmPending, () => wb.choicePending, () => wb.installPending, () => wb.installQueue.length],
+  [() => wb.clarifyPending?.question, () => wb.confirmPending, () => wb.choicePending, () => wb.installPending, () => wb.installQueue.length, () => wb.flowPending],
   () => scrollToBottom()
 )
 
@@ -130,6 +130,18 @@ function clarifyAnswerQuick(text) {
         </div>
       </div>
 
+      <div v-if="wb.flowPending" class="card ask-box">
+        <p class="hint">助手想执行一个流程动作，需要你确认：</p>
+        <p class="ask-q">{{ wb._flowTitle(wb.flowPending) }}</p>
+        <p v-if="wb.flowPending.reason" class="hint">{{ wb.flowPending.reason }}</p>
+        <div class="row ask-actions">
+          <button class="primary" :disabled="wb.flowBusy" @click="wb.approveFlow()">
+            {{ wb.flowBusy ? '启动中…' : '开始' }}
+          </button>
+          <button :disabled="wb.flowBusy" @click="wb.cancelFlow()">取消</button>
+        </div>
+      </div>
+
       <div v-if="wb.clarifyPending?.question" class="card ask-box">
         <p class="hint">设定师在等你的回答：</p>
         <p class="ask-q">{{ wb.clarifyPending.question }}</p>
@@ -155,7 +167,7 @@ function clarifyAnswerQuick(text) {
       <textarea
         v-model="input"
         rows="2"
-        :placeholder="wb.clarifyPending?.question ? '回答设定师…' : wb.confirmPending || wb.choicePending ? '开始 / 取消' : '输入灵感…'"
+        :placeholder="wb.clarifyPending?.question ? '回答设定师…' : wb.confirmPending || wb.choicePending || wb.flowPending ? '开始 / 取消' : '输入灵感…'"
         @keydown.enter.exact.prevent="send"
       />
       <div class="row actions">

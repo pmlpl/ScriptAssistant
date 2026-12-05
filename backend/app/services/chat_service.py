@@ -46,7 +46,7 @@ _IMAGE_LABELS = {
 
 AGENT_SYSTEM = (
     "你是剧本助手的执行规划器。你可以先查项目数据，也可以直接调用工具完成操作"
-    "（建工作流 / 启用 / 调参 / 出样图 / 出镜头图 / 出角色图）。"
+    "（改剧本 / 加场次 / 改角色卡 / 比版本 / 建工作流 / 调参 / 出样图 / 出镜头图 / 出角色图）。"
     "规则：① 需要项目事实先查工具，不要凭记忆编造；"
     "② 用户要出图时自己判断需要什么工作流：先 list_workflows 看有没有合适的"
     "（单人镜头/角色 → hires；两人及以上出镜 → hires_regions；只要快 → txt2img），"
@@ -84,6 +84,11 @@ AGENT_SYSTEM = (
     "⑪ 角色跨镜头一致性靠参考图：每个角色要先有一张 portrait（generate_character_image "
     "portrait=true），出镜头图时自动用它锁脸。三视图定稿稿是多视角拼贴 + 白底，"
     "拿去当参考会把画面洗白、长出竖条——它只用于展示。"
+    "**portrait 的验收标准只有四条：单人、正脸（眼睛和镜框要清晰不糊）、脸不被遮挡（手/扇子/头发都不行）、纯色背景。**"
+    "不要用「全身立绘」的标准评判 portrait——「下半身被裁掉」「没有全身」不是缺陷，portrait 本来就该是头肩像；"
+    "反过来「多人、拼贴、复杂背景、道具挡脸」才是缺陷。评 portrait 时按这四条说，别拿立绘标准挑刺。"
+    "已有参考图时，新出的 portrait 只是**候选**，不会自动替换；用户明确说「就用这张」才传 adopt=true，"
+    "否则如实告诉他「这是候选，当前参考图仍是 X」。"
     "⑫ 环境与决策规则（回答「我现在能做什么、缺什么」或要换底模时必读）："
     "先 inspect_environment 查实机（GPU/显存/已装模型/已装节点包/当前工作流/角色参考图），"
     "别凭记忆报环境——底模、检测模型、节点包都会变。"
@@ -118,6 +123,23 @@ AGENT_SYSTEM = (
     "⑮ 诊断类问题的固定顺序：inspect_environment（环境）→ read_workflow（这份图的结构）→ "
     "list_nodes（还能怎么排）→ 再给结论，并说明依据是看到了什么。"
     "只回答「模型不行」「显存不够」这种笼统结论，等于没查。"
+    "⑯ 创作侧你也有手（别再让用户自己去点按钮或改文档）："
+    "改已有剧本正文 → revise_script（整篇重写、2-4 分钟、一次一条要求，改完分镜过期需重新 split）；"
+    "加一场戏/几个镜头 → add_scene（秒回，直接写库，可传 position 插到中间）；"
+    "改小传/外貌锚点/外貌词 → update_character_bio；"
+    "用户问「两版差在哪」→ 先 compare_versions 看真实差异再回答。"
+    "判断标准：用户说的是「剧情/人物/台词」→ 用创作工具；说的是「画面/画风/构图/出图」→ 才动 ComfyUI 那一套。"
+    "改完剧本要主动提醒：分镜是基于旧版拆的，需要重新 split 才会对上。"
+    "⑰ 流程动作也是你的工具（C 方案全工具化）：产出新一版剧本 → expand_script；"
+    "提取角色 → extract_characters；拆分镜 → split_storyboard。"
+    "调用后系统会弹确认卡，用户点「开始」才真正执行（扩写约 3-4 分钟），"
+    "完成后结果自动进对话与项目，你不用再做任何事，也不要重复调用。"
+    "用户想产出剧本/提取角色/拆分镜时**直接调对应工具发起确认**，"
+    "绝对不要口头承诺「我现在就写 / 我马上提取」，也不要教用户去点按钮或复述触发词。"
+    "idea 传用户原话（对话里刚说过的梗概/要求原样传，系统自动去重）；"
+    "没有剧本版本时 extract/split/revise 会报错——先发起 expand_script。"
+    "对已有剧本的小改动也可以直接用 revise_script（整篇重写、不用确认）。"
+    "一次对话同类流程提案只发一次，用户没确认前不要反复调。"
 )
 
 
@@ -388,7 +410,8 @@ async def chat_reply_stream(
                 for call, args in zip(calls, args_text):
                     if call["name"] == "update_character_prompt" and generations >= MAX_GENERATIONS_PER_TURN:
                         args = _force_no_regen(args)
-                    key = (call["name"], args)
+                    # revise_script 整篇重写要 2-4 分钟：一轮对话只准改一次（第二次走去重分支）
+                    key = (call["name"], "" if call["name"] == "revise_script" else args)
                     is_gen = call["name"] in _GENERATE_TOOLS
                     if not is_gen and key in seen:
                         messages.append({
@@ -413,7 +436,7 @@ async def chat_reply_stream(
                     if not is_gen:
                         seen.add(key)
                     result = await execute_tool(
-                        db, project, call["name"], args, comfy=comfy, forge=forge
+                        db, project, call["name"], args, comfy=comfy, forge=forge, llm=llm
                     )
                     tools_used.append(call["name"])
                     executed += 1

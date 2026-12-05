@@ -138,6 +138,10 @@ export const api = {
   installReject: (pid) => req('POST', `/api/installs/proposals/${pid}/reject`),
   installJob: (jobId) => req('GET', `/api/installs/jobs/${jobId}`),
   installsInstalled: () => req('GET', '/api/installs/installed'),
+  // 流程动作确认（P13.3）：助手发起的扩写/提取/拆分提案
+  flowApprove: (id, pid) => req('POST', `/api/projects/${id}/flows/${pid}/approve`, {}),
+  flowReject: (id, pid) => req('POST', `/api/projects/${id}/flows/${pid}/reject`, {}),
+  flowJob: (id, jobId) => req('GET', `/api/projects/${id}/flows/jobs/${jobId}`),
 }
 
 /** 手动导入资产（multipart）。 */

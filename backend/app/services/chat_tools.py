@@ -11,7 +11,16 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.tables import Asset, Character, ClarifySession, Project, Scene, Shot, Workflow
+from app.models.tables import (
+    Asset,
+    Character,
+    ClarifySession,
+    Project,
+    Scene,
+    ScriptVersion,
+    Shot,
+    Workflow,
+)
 
 READ_TOOL_DEFS = [
     {
@@ -255,14 +264,19 @@ ACTION_TOOL_DEFS = [
             "name": "build_workflow",
             "description": (
                 "按需求新建一份工作流并默认启用。mode 由你判断：单人镜头/角色用 hires，"
-                "两人及以上出镜用 hires_regions（左右分栏，避免人物混体），只要快可用 txt2img。"
+                "两人及以上出镜用 hires_regions（左右分栏，避免人物混体），"
+                "要「一张图锁两张脸」用 dynamic_mask（检测框出每个人 + 每人一张参考图的区域条件），"
+                "只要快可用 txt2img。"
                 "参数不传则按模型架构取默认值。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string", "enum": ["character", "shot"]},
-                    "mode": {"type": "string", "enum": ["txt2img", "hires", "hires_regions"]},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["txt2img", "hires", "hires_regions", "dynamic_mask"],
+                    },
                     "name": {"type": "string", "description": "资产名，缺省自动生成"},
                     "model_id": {"type": "string", "description": "模型清单 id，缺省 animagine-xl-4.0"},
                     "width": {"type": "integer"},
@@ -272,6 +286,25 @@ ACTION_TOOL_DEFS = [
                     "upscale_by": {"type": "number", "description": "高清放大倍数，SDXL 建议 1.2"},
                     "hires_denoise": {"type": "number", "description": "二段去噪强度，0.4-0.6"},
                     "region_strength": {"type": "number", "description": "区域条件强度，0.7-0.8"},
+                    "char_refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "dynamic_mask 专用：两张角色参考图的 ComfyUI input 文件名，"
+                        "顺序=画面从左到右（inspect_environment 的 character_refs[].comfy_input_name）",
+                    },
+                    "detector": {
+                        "type": "string",
+                        "description": "dynamic_mask 专用：人物检测模型，默认 bbox/yolov8n.pt",
+                    },
+                    "detector_threshold": {"type": "number", "description": "检测阈值，默认 0.5"},
+                    "lock_denoise": {
+                        "type": "number",
+                        "description": "dynamic_mask 专用：锁脸段重采样强度，默认 0.4（越大越改脸也越跑偏）",
+                    },
+                    "lock_image_weight": {
+                        "type": "number",
+                        "description": "dynamic_mask 专用：参考图影响强度，默认 0.85",
+                    },
                     "face_detail": {
                         "type": "boolean",
                         "description": "是否加修脸段（FaceDetailer，需要 Impact Pack + 检测模型）",
@@ -434,6 +467,8 @@ ACTION_TOOL_DEFS = [
             "description": (
                 "给某个角色出图（约 40-120 秒）。默认出三视图定稿稿；portrait=true 出单人正面像，"
                 "这张是 IP-Adapter 锁脸用的参考图——要让角色跨镜头保持一致，必须有一张 portrait。"
+                "已有参考图时，新出的 portrait 只是**候选**，不会自动替换；"
+                "只有用户明确说「就用这张」时才传 adopt=true。"
                 "可传 workflow_id/name 强制指定工作流。"
             ),
             "parameters": {
@@ -444,6 +479,13 @@ ACTION_TOOL_DEFS = [
                     "portrait": {
                         "type": "boolean",
                         "description": "true=单人正面参考图（IP-Adapter 用），false/省略=三视图定稿稿",
+                    },
+                    "adopt": {
+                        "type": "boolean",
+                        "description": (
+                            "仅在用户明确同意替换现有参考图时传 true；"
+                            "省略时：没有参考图会自动采用，已有参考图则只生成候选"
+                        ),
                     },
                     "seed": {"type": "integer"},
                     "workflow_id": {"type": "integer"},
@@ -512,6 +554,182 @@ ACTION_TOOL_DEFS = [
             },
         },
     },
+    # ---- P13：创作侧的手（此前 14 个动作工具全在 ComfyUI 侧，剧本一个都改不了） ----
+    {
+        "type": "function",
+        "function": {
+            "name": "revise_script",
+            "description": (
+                "在上一版剧本基础上按修改要求改出新版本（存为 v+1，旧版保留）。"
+                "适合「第二场改成雨夜」「加一条男主被裁员」这类需要重写正文的改动。"
+                "整篇重写较慢（2-4 分钟），一次只提一条要求；改完分镜会过期，需要重新 split。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "requirement": {
+                        "type": "string",
+                        "description": "修改要求，用用户原话或你整理后的明确指令（说清改哪一场、怎么改）",
+                    }
+                },
+                "required": ["requirement"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_scene",
+            "description": (
+                "给项目追加/插入一场戏及其镜头（直接写库，不调模型，秒回）。"
+                "适合「加一个房东上门催租的镜头」这类结构性增补；改已有场次的内容用 revise_script。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "场景标题"},
+                    "summary": {"type": "string", "description": "场景梗概（这场发生了什么）"},
+                    "visual_prompt": {
+                        "type": "string",
+                        "description": "环境/光线/色调/道具，英文 tag 优先（可直接出图）",
+                    },
+                    "position": {
+                        "type": "integer",
+                        "description": "插到第几场（1 起）。不传则追加到最后",
+                    },
+                    "shots": {
+                        "type": "array",
+                        "description": "这场包含的镜头，至少 1 个",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "image_desc": {"type": "string", "description": "画面描述（中文即可）"},
+                                "dialogue": {"type": "string", "description": "台词或旁白"},
+                                "emotion": {"type": "string", "description": "情绪基调"},
+                                "shot_size": {"type": "string", "description": "景别：特写/近景/中景/全景"},
+                                "camera_move": {"type": "string", "description": "运镜：固定/推/拉/摇/移"},
+                                "duration_sec": {"type": "integer", "description": "时长秒数，默认 4"},
+                                "transition": {"type": "string", "description": "转场"},
+                                "sfx": {"type": "string", "description": "音效标记"},
+                                "image_prompt_en": {
+                                    "type": "string",
+                                    "description": "英文出图 tag（可选，不传则出图前要补）",
+                                },
+                            },
+                            "required": ["image_desc"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["title", "shots"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_character_bio",
+            "description": (
+                "改角色卡：小传 / 外貌锚点 / 外貌提示词 / 负面词（只传要改的字段）。"
+                "外貌提示词要含英文 tag，否则出图时中文会被丢弃。"
+                "改了 appearance_prompt 后，已出的角色图和镜头图不会自动变。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "角色名，可部分匹配"},
+                    "bio": {"type": "string", "description": "人物小传"},
+                    "anchor": {
+                        "type": "string",
+                        "description": "外貌锚点串（跨镜头逐字复用的那段描述）",
+                    },
+                    "appearance_prompt": {
+                        "type": "string",
+                        "description": "出图用外貌提示词（中文描述 + 英文 tag 混排）",
+                    },
+                    "negative_prompt": {"type": "string", "description": "出图负面词"},
+                },
+                "required": ["name"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compare_versions",
+            "description": (
+                "对比两版剧本的差异（不传版本号则比最近两版），返回长度、增删行数与差异片段。"
+                "用户问「两版差在哪 / 哪版更好」时先调它，别凭记忆回答。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "a": {"type": "integer", "description": "旧版版本号，默认倒数第二版"},
+                    "b": {"type": "integer", "description": "新版版本号，默认最新版"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    # ---- P13.3 流程动作也是工具（C 方案）：只发起提案，用户确认后才执行 ----
+    {
+        "type": "function",
+        "function": {
+            "name": "expand_script",
+            "description": (
+                "发起「扩写/修订剧本」确认：系统弹确认卡，用户点「开始」才真正执行（约 3-4 分钟），"
+                "完成后新剧本自动落库并出现在对话里。用户想产出剧本时用它，不要口头承诺。"
+                "idea 传用户原话的灵感/修改要求（对话里刚说过的就原样传，系统会自动去重）；"
+                "不传则用项目当前灵感。revise=true 为在上一版基础上修订（需要已有剧本）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "idea": {"type": "string", "description": "用户原话：新灵感或修改要求。缺省用项目当前灵感"},
+                    "revise": {"type": "boolean", "description": "true=修订上一版（需已有剧本），缺省新扩写"},
+                    "reason": {"type": "string", "description": "给用户看的一句话理由（确认卡上展示）"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_characters",
+            "description": (
+                "发起「提取角色」确认：从最新剧本提取角色卡，然后逐个向用户澄清。"
+                "需要项目已有剧本（没有会失败）。调用后弹确认卡，用户点「开始」才执行（约 1-2 分钟）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "给用户看的一句话理由"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "split_storyboard",
+            "description": (
+                "发起「拆分镜」确认：把最新剧本拆成场景与镜头（覆盖式重建分镜表）。"
+                "需要已有剧本。调用后弹确认卡，用户点「开始」才执行（约 2-3 分钟）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "给用户看的一句话理由"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 TOOL_DEFS = READ_TOOL_DEFS + ACTION_TOOL_DEFS
@@ -524,6 +742,10 @@ TOOL_LABELS = {
     "update_workflow": "调参改工作流",
     "update_shot_prompt": "改镜头提示词",
     "update_character_prompt": "改角色提示词",
+    "revise_script": "改写剧本（2-4 分钟）",
+    "add_scene": "加一场戏",
+    "update_character_bio": "改角色卡",
+    "compare_versions": "对比剧本版本",
     "sample_workflow": "出样图（约 1 分钟）",
     "generate_shot_image": "生成镜头图（约 1 分钟）",
     "generate_character_image": "生成角色图（约 1 分钟）",
@@ -532,6 +754,9 @@ TOOL_LABELS = {
     "propose_install": "整理安装方案",
     "install_node_pack": "安装节点包",
     "download_model": "下载模型",
+    "expand_script": "发起扩写确认",
+    "extract_characters": "发起角色提取",
+    "split_storyboard": "发起拆分镜确认",
     "list_installs": "查询已装组件",
     "inspect_environment": "查看出图环境",
     "read_workflow": "读工作流结构",
@@ -751,6 +976,12 @@ def _workflow_spec(kind: str, mode: str, args: dict) -> dict:
         spec["hand_detail"] = True
         if args.get("hand_denoise") is not None:
             spec["hand_denoise"] = float(args["hand_denoise"])
+    # P10 dynamic_mask：每人一张参考图 + 人物检测框
+    for key in ("char_refs", "detector", "detector_threshold", "detector_dilation",
+                "detector_crop_factor", "lock_denoise", "lock_steps", "lock_cfg",
+                "lock_image_weight", "lock_prompt_weight"):
+        if args.get(key) is not None:
+            spec[key] = args[key]
     return spec
 
 
@@ -914,6 +1145,7 @@ async def _generate_character_image(
     result = await image_service.generate_character(
         db, comfy, char, project, seed=int(seed) if seed is not None else None,
         workflow_id=int(wf_id) if wf_id is not None else None, portrait=portrait,
+        adopt=True if args.get("adopt") else None,
     )
     asset = result["asset"]
     payload = {
@@ -922,7 +1154,17 @@ async def _generate_character_image(
         "template": result["template"], "seed": result["seed"],
     }
     if portrait:
-        payload["note"] = "已存为角色参考图，之后出镜头图会自动用它锁脸"
+        payload["adopted"] = result.get("portrait_adopted")
+        payload["current_portrait_asset_id"] = result.get("portrait_asset_id")
+        if result.get("candidate_portrait_asset_id"):
+            payload["candidate_portrait_asset_id"] = result["candidate_portrait_asset_id"]
+            payload["note"] = (
+                f"这是候选参考图（asset {asset.id}），**没有替换**现有的 "
+                f"portrait {result['portrait_asset_id']}。"
+                "用户认可这张的话，带 adopt=true 重出一次或让他到角色卡里选这张。"
+            )
+        else:
+            payload["note"] = "已存为角色参考图，之后出镜头图会自动用它锁脸"
     return payload
 
 
@@ -1007,6 +1249,9 @@ async def _update_character_prompt(
         "regenerated": False,
         "note": "含该角色的镜头要重出才生效",
     }
+    warning = _composition_warning(char.appearance_prompt)
+    if warning:
+        payload["warning"] = warning
     # 形象词变了而基准图不重出 → 角色卡还是旧脸，会让人以为没生效（P5.6 修复）
     if args.get("regenerate", True) and any(c["field"] == "appearance_prompt" for c in changed):
         from app.services import image_service
@@ -1029,6 +1274,218 @@ async def _update_character_prompt(
             payload["regen_error"] = str(e)
             payload["note"] = "形象词已改，但基准图重出失败（提示词已生效，可再调 generate_character_image）"
     return payload
+
+
+# ---- P13 创作侧工具：改剧本 / 加场次 / 改角色卡 / 比版本 ----
+# 在此之前 14 个动作工具全在 ComfyUI 侧，剧本正文一个都改不了（见 docs/11）。
+
+# P13.2：角色卡是「长相与服装」，不是「这张图怎么拍」。助手实测会把
+# "plain pure white background, head and shoulders portrait" 写进 appearance_prompt，
+# 之后每一张有该角色的镜头图都会被要求纯白背景 + 头肩像。写的时候提醒，出图时也会剥掉。
+_COMPOSE_WORDS = (
+    "full body", "full length", "half body", "upper body", "character sheet",
+    "multiple views", "headshot", "bust shot", "portrait", "white background",
+    "plain background", "standing pose", "solo",
+)
+
+
+def _composition_warning(text: str | None) -> str | None:
+    low = (text or "").lower()
+    hits = [w for w in _COMPOSE_WORDS if w in low]
+    if not hits:
+        return None
+    return (
+        f"检测到构图词 {hits}：角色卡只写长相与服装，景别/背景/姿态留给分镜。"
+        "出镜头图时这些词会被自动剥掉，但建议手动删掉，免得误导后面的修改。"
+    )
+
+
+async def _revise_script(db: AsyncSession, project: Project, args: dict, llm) -> dict:
+    requirement = str(args.get("requirement") or "").strip()
+    if not requirement:
+        return {"error": "需要 requirement（改什么、改成什么样）"}
+    if llm is None:
+        return {"error": "对话模型不可用，无法改写剧本（去设置页配模型）"}
+    from app.services.creative_engine import revise_script_once
+
+    result = await revise_script_once(llm, db, project, requirement)
+    result["note"] = (
+        "新版本已存为 v{}（旧版保留，可 compare_versions 对比）；"
+        "分镜仍基于旧版剧本，需要重新 split".format(result["version"])
+    )
+    return result
+
+
+async def _add_scene(db: AsyncSession, project: Project, args: dict) -> dict:
+    title = str(args.get("title") or "").strip()
+    if not title:
+        return {"error": "需要 title（场景标题）"}
+    raw_shots = args.get("shots")
+    if not isinstance(raw_shots, list) or not raw_shots:
+        return {"error": "需要 shots（至少 1 个镜头；只加场景不加镜头，分镜表会缺一场）"}
+
+    shots: list[Shot] = []
+    for i, item in enumerate(raw_shots, start=1):
+        if not isinstance(item, dict):
+            return {"error": f"第 {i} 个镜头格式不对（应为对象）"}
+        desc = str(item.get("image_desc") or "").strip()
+        if not desc:
+            return {"error": f"第 {i} 个镜头缺 image_desc（画面描述）"}
+        en = str(item.get("image_prompt_en") or "").strip()
+        if en:
+            bad = _non_ascii(en)
+            if bad:
+                return {"error": f"第 {i} 个镜头的 image_prompt_en 只能是英文 tag：{bad!r}"}
+        try:
+            duration = int(item.get("duration_sec") or 4)
+        except (TypeError, ValueError):
+            duration = 4
+        shots.append(
+            Shot(
+                seq=i,
+                image_desc=desc,
+                dialogue=str(item.get("dialogue") or "").strip(),
+                emotion=str(item.get("emotion") or "").strip(),
+                shot_size=str(item.get("shot_size") or "").strip(),
+                camera_move=str(item.get("camera_move") or "").strip(),
+                duration_sec=max(1, min(30, duration)),
+                transition=str(item.get("transition") or "").strip(),
+                sfx=str(item.get("sfx") or "").strip(),
+                image_prompt_en=en,
+                status="pending",
+            )
+        )
+
+    existing = (
+        await db.execute(
+            select(Scene).where(Scene.project_id == project.id).order_by(Scene.seq)
+        )
+    ).scalars().all()
+    position = args.get("position")
+    if position is None:
+        seq = (existing[-1].seq + 1) if existing else 1
+    else:
+        try:
+            seq = max(1, min(len(existing) + 1, int(position)))
+        except (TypeError, ValueError):
+            return {"error": "position 要是整数（第几场，1 起）"}
+        for scene in existing:
+            if scene.seq >= seq:
+                scene.seq += 1  # 后移腾位，seq 保持连续
+
+    scene = Scene(
+        project_id=project.id,
+        seq=seq,
+        title=title,
+        summary=str(args.get("summary") or "").strip(),
+        visual_prompt=str(args.get("visual_prompt") or "").strip(),
+        shots=shots,
+    )
+    db.add(scene)
+    # 分镜表变了，项目回到可编辑态（原本 generated 的旧镜头仍是已出图状态，不受影响）
+    project.status = "draft"
+    await db.commit()
+    # 不 refresh：refresh(scene) 会连带把 shots 关系置为过期，异步上下文里再读就是 MissingGreenlet
+    return {
+        "scene_id": scene.id,
+        "seq": scene.seq,
+        "title": scene.title,
+        "shots": [{"shot_id": s.id, "seq": s.seq, "image_desc": _clip(s.image_desc, 60)} for s in shots],
+        "shot_count": len(shots),
+        "total_scenes": len(existing) + 1,
+        "note": "场景与镜头已入库；要出图先补 image_prompt_en（没有英文 tag 的镜头无法出图）",
+    }
+
+
+async def _update_character_bio(db: AsyncSession, project: Project, args: dict) -> dict:
+    char = await _locate_character(db, project, args)
+    if char is None:
+        return {"error": "找不到该角色（可先 list_characters 查）"}
+    changed: list[dict] = []
+    for field in ("bio", "anchor", "appearance_prompt", "negative_prompt"):
+        if args.get(field) is None:
+            continue
+        text = str(args[field]).strip()
+        if not text:
+            return {"error": f"{field} 不能为空（要清空就整段重写，不要传空串）"}
+        if field in ("appearance_prompt", "negative_prompt"):
+            # 允许中文说明，但必须留至少一条英文 tag：english_tags 会把纯中文整段丢掉
+            from app.services.prompt_factory import english_tags
+
+            if not english_tags(text):
+                return {
+                    "error": (
+                        f"{field} 里至少要有一条英文 tag（如 'black hair, school uniform'）——"
+                        "出图只认 ASCII 词条，纯中文等于没写"
+                    )
+                }
+        old = getattr(char, field) or ""
+        if old.strip() != text:
+            setattr(char, field, text)
+            changed.append({"field": field, "from": _clip(old, 200), "to": _clip(text, 200)})
+    if not changed:
+        return {"error": "没有可改的项：给 bio / anchor / appearance_prompt / negative_prompt 之一"}
+    await db.commit()
+    payload = {
+        "character_id": char.id,
+        "name": char.name,
+        "changed": changed,
+        "note": "角色卡已更新；已出的图和已拆的分镜不会自动变，要生效得重出/重新 split",
+    }
+    warning = _composition_warning(char.appearance_prompt)
+    if warning:
+        payload["warning"] = warning
+    return payload
+
+
+async def _compare_versions(db: AsyncSession, project: Project, args: dict) -> dict:
+    import difflib
+
+    rows = (
+        await db.execute(
+            select(ScriptVersion)
+            .where(ScriptVersion.project_id == project.id)
+            .order_by(ScriptVersion.version)
+        )
+    ).scalars().all()
+    if len(rows) < 2:
+        return {"error": f"只有 {len(rows)} 版剧本，没法对比（至少要有两版）"}
+    by_version = {r.version: r for r in rows}
+
+    def pick(key: str, default):
+        raw = args.get(key)
+        if raw is None:
+            return default
+        try:
+            v = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return by_version.get(v)
+
+    a = pick("a", rows[-2])
+    b = pick("b", rows[-1])
+    if a is None or b is None:
+        return {"error": f"版本号不存在；现有版本：{[r.version for r in rows]}"}
+    if a.version == b.version:
+        return {"error": "两次给的是同一版"}
+
+    old_lines = a.content.splitlines()
+    new_lines = b.content.splitlines()
+    diff = list(
+        difflib.unified_diff(old_lines, new_lines, fromfile=f"v{a.version}", tofile=f"v{b.version}", n=1)
+    )
+    added = sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
+    text = "\n".join(diff)
+    if len(text) > 2500:
+        text = text[:2500] + "\n…（差异过长，只截前 2500 字）"
+    return {
+        "a": {"version": a.version, "chars": len(a.content), "lines": len(old_lines)},
+        "b": {"version": b.version, "chars": len(b.content), "lines": len(new_lines)},
+        "stats": {"added_lines": added, "removed_lines": removed},
+        "diff": text,
+        "note": "diff 只截前后 1 行上下文；要看全文用 get_storyboard 或直接读版本内容",
+    }
 
 
 # ---- P5.3 看图反馈循环：读成图真实参数 → 按反馈调参 → 重出对比 ----
@@ -1317,6 +1774,43 @@ async def _execute_install(db: AsyncSession, project: Project, args: dict, kind:
     }
 
 
+# ---- P13.3 流程动作提案：只登记，用户确认后才执行 ----
+
+_FLOW_LABELS = {"expand": "扩写/修订剧本", "extract": "提取角色", "split": "拆分镜"}
+
+
+async def _propose_flow(db: AsyncSession, project: Project, args: dict, kind: str) -> dict:
+    from app.services import flow_actions
+
+    params: dict = {}
+    if kind == "expand":
+        idea = str(args.get("idea") or "").strip()
+        if idea:
+            params["idea"] = idea[:20000]
+        if args.get("revise"):
+            params["revise"] = True
+    has_script = await db.scalar(
+        select(ScriptVersion.id).where(ScriptVersion.project_id == project.id).limit(1)
+    ) is not None
+    if kind == "expand" and params.get("revise") and not has_script:
+        return {"error": "项目还没有剧本版本，不能修订：先扩写一版（expand_script 不带 revise）"}
+    if kind in ("extract", "split") and not has_script:
+        return {"error": f"项目还没有剧本版本：先发起扩写（expand_script）才能{_FLOW_LABELS[kind]}"}
+
+    proposal = flow_actions.propose(kind, project.id, params=params, reason=str(args.get("reason") or ""))
+    return {
+        "confirm": {
+            "proposal_id": proposal["id"],
+            "kind": kind,
+            "revise": bool(params.get("revise")),
+            "idea": params.get("idea") or "",
+            "reason": proposal["reason"],
+        },
+        "status": "pending_user_confirmation",
+        "next": "等用户点「开始」；系统会直接执行，完成后结果自动进对话和项目，不需要你再调任何工具",
+    }
+
+
 # ---- P9 助手自主决策层：环境探查 / 读工作流 / 查节点 / 提交自构图 ----
 
 
@@ -1364,7 +1858,7 @@ async def _submit_workflow(db: AsyncSession, project: Project, args: dict, comfy
 
 async def execute_tool(
     db: AsyncSession, project: Project, name: str, arguments: str | dict,
-    *, comfy=None, forge=None,
+    *, comfy=None, forge=None, llm=None,
 ) -> str:
     """执行工具并返回 JSON 字符串（工具消息内容）。异常也转成可读文本，让模型继续回答。"""
     try:
@@ -1412,6 +1906,12 @@ async def execute_tool(
             result = _list_installs()
         elif name == "propose_install":
             result = await _propose_install(db, project, args)
+        elif name == "expand_script":
+            result = await _propose_flow(db, project, args, "expand")
+        elif name == "extract_characters":
+            result = await _propose_flow(db, project, args, "extract")
+        elif name == "split_storyboard":
+            result = await _propose_flow(db, project, args, "split")
         elif name == "install_node_pack":
             result = await _execute_install(db, project, args, "node_pack")
         elif name == "download_model":
@@ -1424,6 +1924,14 @@ async def execute_tool(
             result = await _list_nodes(comfy, args)
         elif name == "submit_workflow":
             result = await _submit_workflow(db, project, args, comfy)
+        elif name == "revise_script":
+            result = await _revise_script(db, project, args, llm)
+        elif name == "add_scene":
+            result = await _add_scene(db, project, args)
+        elif name == "update_character_bio":
+            result = await _update_character_bio(db, project, args)
+        elif name == "compare_versions":
+            result = await _compare_versions(db, project, args)
         else:
             result = {"error": f"未知工具：{name}"}
     except Exception as e:  # noqa: BLE001 - 工具失败不能让对话断掉

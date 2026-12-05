@@ -1,5 +1,6 @@
 """测试夹具：aiosqlite 内存库（全异步）+ FakeLLM（不打真实 LLM）。"""
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 import pytest
@@ -128,6 +129,26 @@ class FakeLLM:
                         "url": "https://github.com/a/ComfyUI-Foo.git",
                         "reason": "缺节点",
                     }, ensure_ascii=False),
+                }],
+                "usage": usage,
+            }
+        # P13.3 流程动作：当前问题本身就是指令时才发起对应提案（历史区含「已产出剧本 v1」
+        # 这类字样，不能按子串匹配——只看【当前问题】尾段并整句匹配）
+        tail = text.rsplit("【当前问题】", 1)[-1].strip()
+        flow = re.fullmatch(r"(产出剧本吧|产出剧本|提取角色|创作角色|开始创作角色|拆分镜)", tail)
+        if flow:
+            if tail.startswith(("产出剧本",)):
+                name, args = "expand_script", {"idea": tail, "reason": "用户要产出剧本"}
+            elif "提取角色" in tail or "创作角色" in tail:
+                name, args = "extract_characters", {"reason": "用户要提取角色"}
+            else:
+                name, args = "split_storyboard", {"reason": "用户要拆分镜"}
+            return {
+                "content": "",
+                "tool_calls": [{
+                    "id": "call-flow",
+                    "name": name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
                 }],
                 "usage": usage,
             }

@@ -47,20 +47,18 @@ async def expand_idea_stream(
     if request_text:
         if not use_reference:
             project.idea = request_text  # 新灵感成为项目当前灵感
-        # 确认流里用户原话已在「待确认 / 选一个」前记过一次，不重复记：
-        # 最近一条 user 消息与本句相同、且其后紧跟 assistant 的 ask → 视为同一句
+        # 用户原话通常已被记过：确认流里记在「待确认」卡之前；P13.3 工具流里记在
+        # chat_reply_stream（聊天入口先落库再进工具循环）。两种链路的共同点是
+        # 最近一条 user 消息就是这句原话 → 相同即视为重复，不再追加。
         recent = (await db.execute(
             select(ChatMessage.role, ChatMessage.kind, ChatMessage.text)
             .where(ChatMessage.project_id == project.id)
             .order_by(ChatMessage.id.desc()).limit(4)
         )).all()
-        seen_ask = False
         duplicate = False
-        for role, kind, text in recent:
-            if role == "assistant" and kind == "ask":
-                seen_ask = True
-            elif role == "user":
-                duplicate = seen_ask and text == request_text
+        for role, _kind, text in recent:
+            if role == "user":
+                duplicate = text == request_text
                 break
         if not duplicate:
             await add_message(db, project.id, "user", request_text, commit=True)
@@ -76,25 +74,9 @@ async def expand_idea_stream(
     system = SYSTEM_EXPAND
     base_version = None
     if use_reference:
-        prev = await db.scalar(
-            select(ScriptVersion)
-            .where(ScriptVersion.project_id == project.id)
-            .order_by(ScriptVersion.version.desc())
-            .limit(1)
-        )
-        if prev is None:
-            raise ValueError("该项目还没有剧本版本，无法引用上一版")
-        base_version = prev.version
-        chars = (await db.execute(select(Character).where(Character.project_id == project.id).order_by(Character.id))).scalars().all()
-        char_lines = [
-            f"- {c.name}：{c.anchor}" for c in chars if c.anchor
-        ] or ["（暂无角色卡，人物以剧本为准）"]
+        head, base_version = await revise_context(db, project)
         instruction = request_text or "在上一版基础上优化"
-        user = (
-            f"【上一版剧本（v{prev.version}）】\n{prev.content}\n\n"
-            "【已定稿角色设定（外貌锚点逐字保留）】\n" + "\n".join(char_lines)
-            + f"\n\n【修改要求】\n{instruction}{answer_block}"
-        )
+        user = f"{head}\n\n【修改要求】\n{instruction}{answer_block}"
         system = SYSTEM_EXPAND_REVISE
     else:
         user = f"{project.idea}{answer_block}"
@@ -278,3 +260,88 @@ async def get_storyboard(db: AsyncSession, project_id: int) -> list[Scene]:
         .order_by(Scene.seq)
     )
     return list(result.scalars().all())
+
+
+# ---- P13：工具版「修订上一版」（对话里说「第二场改雨夜」时由助手自己调） ----
+
+async def revise_context(db: AsyncSession, project: Project) -> tuple[str, int]:
+    """拼「上一版剧本 + 已定稿角色锚点」的公共前缀，返回 (head, base_version)。
+
+    expand(use_reference=True) 与 revise_script_once 共用，保证两条路径喂给模型的
+    上下文逐字一致——否则同一句修改要求会得到两种结果，排查时无从对照。
+    """
+    prev = await db.scalar(
+        select(ScriptVersion)
+        .where(ScriptVersion.project_id == project.id)
+        .order_by(ScriptVersion.version.desc())
+        .limit(1)
+    )
+    if prev is None:
+        raise ValueError("该项目还没有剧本版本，无法引用上一版：先 expand 出一版")
+    chars = (
+        await db.execute(
+            select(Character).where(Character.project_id == project.id).order_by(Character.id)
+        )
+    ).scalars().all()
+    char_lines = [f"- {c.name}：{c.anchor}" for c in chars if c.anchor] or [
+        "（暂无角色卡，人物以剧本为准）"
+    ]
+    head = (
+        f"【上一版剧本（v{prev.version}）】\n{prev.content}\n\n"
+        "【已定稿角色设定（外貌锚点逐字保留）】\n" + "\n".join(char_lines)
+    )
+    return head, prev.version
+
+
+async def revise_script_once(
+    llm: LLMClient, db: AsyncSession, project: Project, requirement: str
+) -> dict:
+    """非流式修订：收集全文后存为新版本，返回给工具层。
+
+    为什么不做流式：工具调用期间前端只有一个 progress 气泡，逐 token 推出去也没有容器接；
+    宁可等完一次性返回，也不要一半剧本一半工具消息。
+    慢是真的慢（整篇重写 2-4 分钟），所以调用方要在 progress 里说清楚。
+    """
+    from app.services.chat_log import add_message
+
+    head, base_version = await revise_context(db, project)
+    user = f"{head}\n\n【修改要求】\n{requirement}"
+    usage: dict = {}
+    parts: list[str] = []
+    async for token in llm.chat_stream(
+        SYSTEM_EXPAND_REVISE, user, on_usage=lambda u: usage.update(u or {})
+    ):
+        parts.append(token)
+    content = "".join(parts).strip()
+    if not content:
+        raise ValueError("模型返回空内容（网关可能中断），这次没有生成新版本")
+
+    last_version = await db.scalar(
+        select(ScriptVersion.version)
+        .where(ScriptVersion.project_id == project.id)
+        .order_by(ScriptVersion.version.desc())
+        .limit(1)
+    )
+    version = (last_version or 0) + 1
+    sv = ScriptVersion(project_id=project.id, version=version, content=content)
+    db.add(sv)
+    # 新剧本落库后分镜就过期了：状态回到 draft，前端会提示需要重新 split
+    project.status = "draft"
+    await add_message(
+        db, project.id, "assistant", content, "done",
+        {
+            "version": version, "length": len(content), "usage": usage or None,
+            "mode": "revise_tool", "base_version": base_version,
+        },
+    )
+    await db.commit()
+    await db.refresh(sv)
+    return {
+        "script_version_id": sv.id,
+        "version": version,
+        "base_version": base_version,
+        "length": len(content),
+        "chars": len(content),
+        "stale_storyboard": True,
+        "note": "新版本已存；分镜还是上一版剧本拆的，需要重新 split 才能对上",
+    }

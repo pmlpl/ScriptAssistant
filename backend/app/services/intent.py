@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 
-INTENTS = ("chat", "expand", "revise", "unclear")
+INTENTS = ("chat", "expand", "revise", "extract", "unclear")
 
 _GREET = re.compile(
     r"^(你好|您好|hi|hello|hey|嗨|哈喽|在吗|早上好|下午好|晚上好|谢谢|多谢|辛苦了|再见|拜拜|ok|好的|嗯+)[!！。.~～\s]*$",
@@ -39,6 +39,13 @@ _IMPERATIVE = re.compile(
 _IMAGE = re.compile(
     r"(角色图|镜头图|出图|生成图|做图|做角色|做镜头|开始做|出角色|出镜头|跑图|批量出图|形象图)"
 )
+# 角色提取/创作角色卡类指令 → extract：意图层此前没有这个出口，
+# 「创作」命中扩写动词 +「角色」被当泛化词剥掉，实测弹了「扩写剧本」确认卡（P13 走查反馈）
+_CHARACTERS = re.compile(
+    r"(提取角色|创建角色|创作角色|产出角色|生成角色|抽角色|建角色|角色提取|角色卡|角色设定)"
+)
+# 提到「图/立绘」的是出图指令（chat 有出图工具），不是建角色卡，要排除掉
+_CHARACTERS_EXCLUDE = re.compile(r"(角色图|形象图|立绘|三视图)")
 # 安装/环境配置类指令 → 对话：比「带素材的长文本」更具体，必须先拦
 # （用户实测：一段 100 字的「装 IP-Adapter」说明被 ③ 当成故事梗概直接扩写了）
 _INSTALL = re.compile(
@@ -48,7 +55,8 @@ _INSTALL = re.compile(
 )
 _SCRIPT_ACTION = re.compile(r"(写一|写个|写篇|重写|改写|扩写|续写|润色|优化剧本|修改剧本)")
 # 创作动词：产出新剧本
-_EXPAND = re.compile(r"(写一|写个|写篇|写剧|编剧|扩写|创作|生成|来一|给我一|做一个|做一集|改编)")
+# 「产出」不在表里时，实测「产出剧本吧」被判成 chat，助手空承诺了四轮（P13 走查反馈）
+_EXPAND = re.compile(r"(写一|写个|写篇|写剧|编剧|扩写|创作|生成|来一|给我一|做一个|做一集|改编|产出)")
 _STORY_MATERIAL_MIN = 30  # 故事梗概起码这个长度才算「带素材」
 _GENERIC_WORDS = re.compile(
     r"(剧本|故事|分镜|角色|一下|一个|这个|那个|帮我|麻烦|请你|请|可以|能|可能|我|你|的|了|吗|呢|吧|啊|把|给|在|更|更加|再|点|些|下|文字|内容|情节|台词)"
@@ -78,6 +86,16 @@ def classify(text: str, has_script: bool) -> dict:
     # ①b 明确提问句 → 对话问答（除非同时带命令式改写要求）
     if _ASK.search(t) and not _IMPERATIVE.search(t):
         return {"intent": "chat", "needs_confirm": False, "generic": generic}
+    # ①e 角色提取/建角色卡 → extract（弹确认卡再跑：提取会覆盖现有 characters 表）。
+    # 必须排在 ①c 之前：「产出角色内容」含「出角色」会被 _IMAGE 拦去 chat；
+    # 带问号的咨询（怎么提取角色）仍走 chat。
+    if (
+        _CHARACTERS.search(t)
+        and not _CHARACTERS_EXCLUDE.search(t)
+        and not _SCRIPT_ACTION.search(t)
+        and not _INTERROG.search(t)
+    ):
+        return {"intent": "extract", "needs_confirm": True, "generic": False}
     # ①c 出图/做角色图类指令 → 对话（避免误判成「新写 / 修订」弹选择）
     if _IMAGE.search(t) and not _SCRIPT_ACTION.search(t):
         return {"intent": "chat", "needs_confirm": False, "generic": generic}

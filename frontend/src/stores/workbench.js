@@ -65,6 +65,10 @@ export const useWorkbench = defineStore('workbench', {
     installPending: null, // P7：助手提出的安装方案 {proposal_id, kind, name, url, reason, folder, size_bytes}
     installQueue: [], // 同一轮里的后续方案排队，逐个确认（节点包 + 多个权重模型）
     installBusy: false,
+    flowPending: null, // P13.3：助手发起的流程提案 {proposal_id, kind: expand|extract|split, revise, idea, reason}
+    flowBusy: false,
+    flowJob: null, // 用户确认后进行中的流程任务（轮询进度）
+    flowTimer: null,
     streamText: '',
 
     // 批量出图
@@ -140,6 +144,7 @@ export const useWorkbench = defineStore('workbench', {
       this.choicePending = null
       this.installPending = null
       this.installQueue = []
+      this.flowPending = null
       try {
         const rows = (await api.chatMessages(this.projectId)).messages
         this.chat = rows.map(fromServer)
@@ -484,26 +489,6 @@ export const useWorkbench = defineStore('workbench', {
     },
 
     // ---- 意图路由（后端纯规则，零 LLM）：宁可多问一句，不错跑一次 3-4 分钟的扩写 ----
-    /** 高成本动作先确认：气泡 + 「开始 / 取消」；待确认态写进对话日志，刷新可恢复。 */
-    async askConfirm(intent, idea) {
-      const text =
-        intent === 'revise'
-          ? `将在剧本 v${this.scriptVersions[0]?.version ?? ''} 基础上修订 · 约 3-4 分钟`
-          : '将开始扩写新剧本 · 约 3-4 分钟'
-      this.sayLocal('assistant', text, 'ask', { topic: `confirm:${intent}`, idea })
-      this.confirmPending = { intent, idea }
-    },
-
-    /** 规则判不准：让用户选「新扩写 / 修订上一版」。 */
-    async askChoice(idea) {
-      const hasScript = this.scriptVersions.length > 0
-      this.sayLocal('assistant', hasScript ? '新写一版，还是在上一版基础上改？' : '要开始扩写吗？', 'ask', {
-        topic: 'choice',
-        idea,
-      })
-      this.choicePending = { idea }
-    },
-
     async cancelPending() {
       this.confirmPending = null
       this.choicePending = null
@@ -516,6 +501,7 @@ export const useWorkbench = defineStore('workbench', {
       if (!p) return
       this.confirmPending = null
       if (!quiet) this.sayLocal('user', '开始')
+      if (p.intent === 'extract') return this.extract()
       await this.expand(p.idea, { revise: p.intent === 'revise', silentUser: true })
     },
 
@@ -548,10 +534,15 @@ export const useWorkbench = defineStore('workbench', {
               this.chat[idx].images.push({ url: ev.data.url, label: ev.data.label || '成图' })
             }
           } else if (ev.event === 'confirm') {
-            // P7：助手提出安装方案 → 弹确认卡，用户点同意才签发 token
-            // 一轮多个方案时排队，避免后来的覆盖前一个（确认卡只有一张）
-            if (this.installPending) this.installQueue.push(ev.data)
-            else this.installPending = ev.data
+            // 确认卡：流程动作（expand/extract/split，P13.3）与安装方案（P7）共用 confirm 事件，
+            // 按 kind 分流；同轮多个方案排队，避免后来的覆盖前一个（确认卡只有一张）
+            if (['expand', 'extract', 'split'].includes(ev.data?.kind)) {
+              this.flowPending = ev.data
+            } else if (this.installPending) {
+              this.installQueue.push(ev.data)
+            } else {
+              this.installPending = ev.data
+            }
           } else if (ev.event === 'done') {
             this.chat[idx].kind = 'done'
             this.chat[idx].meta = ''
@@ -627,7 +618,83 @@ export const useWorkbench = defineStore('workbench', {
       this.sayLocal('user', `先不装：${p.name}`)
     },
 
-    /** 发送入口：澄清回答 / 待确认 → 开始或取消 / 意图路由 → 对话问答 / 扩写 / 修订 / 选一个。 */
+    // ---- P13.3 流程动作确认：助手发起的扩写/提取/拆分提案，用户点「开始」才执行 ----
+
+    _flowTitle(p) {
+      if (p.kind === 'extract') return '将提取角色并逐个澄清 · 约 1-2 分钟'
+      if (p.kind === 'split') return '将拆分场景与镜头（覆盖现有分镜） · 约 2-3 分钟'
+      return p.revise ? '将在上一版基础上修订剧本 · 约 3-4 分钟' : '将扩写新剧本 · 约 3-4 分钟'
+    },
+
+    async approveFlow(quiet = false) {
+      const p = this.flowPending
+      if (!p || this.flowBusy) return
+      this.flowBusy = true
+      if (!quiet) this.sayLocal('user', '开始')
+      try {
+        const job = await api.flowApprove(this.projectId, p.proposal_id)
+        this.flowPending = null
+        this.flowJob = job
+        this.sayLocal('system', `${this._flowTitle(p)}——已开始`, 'progress')
+        this.pollFlow()
+      } catch (e) {
+        this.sayLocal('system', `启动失败：${e.message}`, 'error')
+      } finally {
+        this.flowBusy = false
+      }
+    },
+
+    cancelFlow() {
+      const p = this.flowPending
+      if (!p) return
+      api.flowReject(this.projectId, p.proposal_id).catch(() => {})
+      this.flowPending = null
+      this.sayLocal('user', '取消')
+    },
+
+    pollFlow() {
+      if (this.flowTimer) clearInterval(this.flowTimer)
+      this.flowTimer = setInterval(async () => {
+        if (!this.flowJob) return clearInterval(this.flowTimer)
+        try {
+          this.flowJob = await api.flowJob(this.projectId, this.flowJob.id)
+        } catch {
+          return
+        }
+        const j = this.flowJob
+        if (j.status === 'done') {
+          clearInterval(this.flowTimer)
+          this.flowTimer = null
+          await this._flowDone(j)
+        } else if (j.status === 'error') {
+          clearInterval(this.flowTimer)
+          this.flowTimer = null
+          this.sayLocal('system', `${this._flowTitle(j)}失败：${j.error || '未知原因'}`, 'error')
+          this.flowJob = null
+        }
+      }, 1500)
+    },
+
+    async _flowDone(j) {
+      this.flowJob = null
+      if (j.kind === 'expand') {
+        const v = j.result?.version
+        this.say('system', v ? `剧本 v${v} 已生成（${j.result.length} 字），已写入项目` : '剧本已生成', 'done')
+        await Promise.all([this.loadScript(), this.loadScriptVersions()])
+        await this.loadProjectSilently()
+      } else if (j.kind === 'extract') {
+        const chars = j.result?.characters || []
+        this.say('system', `已提取 ${chars.length} 个角色，开始逐个澄清`, 'done')
+        await this.refreshCharacters()
+        for (const c of chars) await this.clarifyLoop(`character:${c.id}`, c.name)
+      } else if (j.kind === 'split') {
+        this.say('system', j.result?.text || '拆分完成', 'done')
+        await this.refreshStoryboard()
+        await this.loadProjectSilently()
+      }
+    },
+
+    /** 发送入口（C 方案）：澄清回答 → 待确认应答 → 全部交给对话模型（意图由模型 + 工具决定）。 */
     async dispatch(text) {
       const t = text.trim()
       if (!t) return
@@ -635,43 +702,29 @@ export const useWorkbench = defineStore('workbench', {
         await this.answerClarify(t) // answerClarify 内部记录用户消息
         return
       }
-      if (this.confirmPending || this.choicePending) {
+      if (this.confirmPending || this.choicePending || this.flowPending) {
         const r = await api.intent(this.projectId, t).catch(() => null)
-        if (r?.is_cancel) return this.cancelPending()
+        if (r?.is_cancel) {
+          if (this.flowPending) return this.cancelFlow()
+          return this.cancelPending()
+        }
         if (r?.is_confirm) {
-          // 「选一个」里按确认 = 保守取新扩写；「待确认」按原意图
+          // 「选一个」里按确认 = 保守取新扩写；「待确认」按原意图；流程提案直接启动
           this.sayLocal('user', t)
+          if (this.flowPending) return this.approveFlow(true)
           return this.confirmPending ? this.runConfirm(true) : this.runChoice(false, true)
         }
-        // 不是确认/取消：当作新输入重新路由
-        this.confirmPending = this.choicePending = null
+        // 不是确认/取消：当作新输入重新进对话
+        this.confirmPending = this.choicePending = this.flowPending = null
       }
-      if (this.expanding) return
+      if (this.chatting || this.expanding) return
 
-      let r
-      try {
-        r = await api.intent(this.projectId, t)
-      } catch (e) {
-        this.sayLocal('system', `意图识别失败：${e.message}`, 'error')
+      if (this.llmSettings && this.llmSettings.api_key_set === false) {
+        this.sayLocal('user', t)
+        this.sayLocal('assistant', '还没有配置对话模型：打开「设置 → 模型」，填好接口地址、模型和 API Key 后再问一次。')
         return
       }
-      if (r.intent === 'chat') {
-        if (this.llmSettings && this.llmSettings.api_key_set === false) {
-          this.sayLocal('user', t)
-          this.sayLocal('assistant', '还没有配置对话模型：打开「设置 → 模型」，填好接口地址、模型和 API Key 后再问一次。')
-          return
-        }
-        return this.chatReply(t)
-      }
-      if (r.intent === 'unclear') {
-        this.sayLocal('user', t)
-        return this.askChoice(t)
-      }
-      if (r.needs_confirm) {
-        this.sayLocal('user', t)
-        return this.askConfirm(r.intent, t)
-      }
-      return this.expand(t, { revise: r.intent === 'revise' })
+      return this.chatReply(t)
     },
 
     /** 设置页保存：PATCH /projects 后同步本地 project。 */
